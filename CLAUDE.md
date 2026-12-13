@@ -228,8 +228,9 @@ which game functions ran (useful to check a parser's callbacks). `IDirectDrawSur
 every texture and refused (warnings), apparently without harm.
 
 Settings menu and resolution (2026-12-13): F10 opens the port's menu (`options.rs`, after
-recomp_kit's: page Display with Fullscreen, Resolution, Anti-aliasing; keyboard and mouse, no
-pad). While it is open `window::pump` waits in it and the game's clocks stand still
+recomp_kit's: page Display with Fullscreen, Resolution, Anti-aliasing; keyboard and mouse).
+Black & White stays a mouse and keyboard game: no gamepad control, not in the menu either
+(the user's decision). While it is open `window::pump` waits in it and the game's clocks stand still
 (`kernel32::pause`, `guest_elapsed`: GetTickCount, timeGetTime, QPC, RDTSC; scripted input and
 shots keep real time). The resolution is the game's own screen: the game reads
 `HKCU\...\Black & White\BWSetup` ScreenW/ScreenH at start (0x642f49, default 800x600; patch

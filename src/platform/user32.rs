@@ -209,7 +209,7 @@ fn poll(wait: Duration) {
                     }
                 }
             }
-            Input::Focus(true) | Input::Poke(..) | Input::Pad(..) => {}
+            Input::Focus(true) | Input::Poke(..) => {}
         }
     }
     let now = super::kernel32::ms_since_start();

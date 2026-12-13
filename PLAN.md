@@ -5,7 +5,7 @@
 - 2026-12-13: Modernisation, step 1: the port's settings menu (F10, from recomp_kit) with
   Fullscreen, Resolution, Anti-aliasing; the game stands still while it is open. The
   resolution is the game's own screen (BWSetup ScreenW/ScreenH), wide sizes natively wide.
-  Open: pad in the menu; resolution in the launcher; a change of resolution without restart;
+  Open: resolution in the launcher; a change of resolution without restart;
   32-bit colour (ScreenD, default 16) and the detail level (detailidx) as settings.
 
 - 2026-12-13: Launcher (`launcher/`, egui): CD image + patch 1.20 + patch 1.42 chosen or
