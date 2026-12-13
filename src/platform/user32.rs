@@ -196,6 +196,11 @@ fn poll(wait: Duration) {
                 s.queue.push_back(m(msg, buttons(&s.keys), (x as u32 & 0xffff) | (y as u32) << 16));
             }
             Input::Wheel(n) => {
+                // turns nobody reads (the menus) are dropped, not saved up for the world
+                if super::kernel32::ms_since_start().wrapping_sub(WHEEL_READ.load(std::sync::atomic::Ordering::Relaxed)) > 500 {
+                    WHEEL.store(0, std::sync::atomic::Ordering::Relaxed);
+                }
+                WHEEL.fetch_add(n * 120, std::sync::atomic::Ordering::Relaxed);
                 let (x, y) = s.mouse;
                 s.queue.push_back(m(WM_MOUSEWHEEL, buttons(&s.keys) | ((n * 120) as u32) << 16, (x as u32 & 0xffff) | (y as u32) << 16));
             }
@@ -310,6 +315,19 @@ fn validate(hwnd: u32) {
         w.dirty = false;
     }
 }
+
+/// The wheel's turns (120 a notch, positive away from the user) not yet read by DirectInput.
+static WHEEL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// The wheel's turns since the last call: DirectInput's mouse reports them as its z axis
+/// (the game zooms by that, 0x7e4810, not by WM_MOUSEWHEEL, which its window ignores).
+pub fn take_wheel() -> i32 {
+    WHEEL_READ.store(super::kernel32::ms_since_start(), std::sync::atomic::Ordering::Relaxed);
+    WHEEL.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// When DirectInput last read the wheel (ms since start).
+static WHEEL_READ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 fn write_msg(p: u32, m: &Msg) {
     let mm = mem();

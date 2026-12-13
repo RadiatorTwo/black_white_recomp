@@ -2,8 +2,9 @@
 //! game: no joysticks or gamepads are offered (EnumDevices finds none).
 //!
 //! Keyboard and mouse are read by their state (GetDeviceState) from the window's input
-//! (`user32`): the keyboard's 256 keys by DIK code, the mouse's movement since the last read
-//! and its buttons. Buffered data (GetDeviceData) is not offered yet.
+//! (`user32`): the keyboard's 256 keys by DIK code, the mouse's movement and wheel (z, 120 a
+//! notch: the game zooms by it) since the last read and its buttons. Buffered data
+//! (GetDeviceData) is not offered yet.
 
 use super::{Import, arg, free, mem};
 use crate::rt::Cpu;
@@ -232,6 +233,7 @@ fn mouse_state(out: u32, size: u32) -> u32 {
     m.slice(out, size as usize).fill(0);
     m.wr32(out, (x - lx) as u32);
     m.wr32(out + 4, (y - ly) as u32);
+    m.wr32(out + 8, super::user32::take_wheel() as u32);
     for (k, vk) in [1u8, 2, 4].into_iter().enumerate() {
         if 12 + k < size as usize && super::user32::key_down(vk) {
             m.wr8(out + 12 + k as u32, 0x80);

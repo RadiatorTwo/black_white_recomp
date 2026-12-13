@@ -201,6 +201,11 @@ fn parse_script(text: &str) -> VecDeque<(u64, Input)> {
             for (n, ch) in text.chars().filter(|&c| (c as u32) < 256).enumerate() {
                 ev.push((t + 50 * n as u64, Input::Char(if ch == '_' { b' ' } else { ch as u8 })));
             }
+        } else if let Some(n) = what.strip_prefix("wheel@") {
+            // wheel notches, positive away from the user
+            if let Ok(n) = n.parse() {
+                ev.push((t, Input::Wheel(n)));
+            }
         } else if let Some(p) = what.strip_prefix("poke@") {
             let hex = |s: &str| u32::from_str_radix(s, 16).ok();
             if let Some((a, v)) = p.split_once('=').and_then(|(a, v)| Some((hex(a)?, hex(v)?))) {

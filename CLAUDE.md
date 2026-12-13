@@ -202,8 +202,13 @@ texture upload as PNG (alpha 0 magenta).
 
 How far it runs (2026-11-05): the start-up videos play (Bink), the game loads in ~5 s and
 shows the name login ("Bitte gib deinen Namen ..."), which takes mouse and keyboard. Input:
-window messages, GetAsyncKeyState and GetCursorPos (client area = screen); DirectInput's
-device is created but never read. The main window (`user32` `main`, input target) is the
+window messages, GetAsyncKeyState and GetCursorPos (client area = screen). The mouse wheel
+only through DirectInput: the game's window procedure ignores WM_MOUSEWHEEL (0x20a goes to its
+default case, table 0x7dc894); in play, 0x7e4810 reads the system mouse's DIMOUSESTATE and
+adds lZ to the zoom counter 0xe85300 (callers 0x44f9e8, 0x4528a3, 0x54d858, 0x5f8efd,
+0x5f95dc; not in the menus or the creature select). `dinput.rs` reports the wheel's turns
+there (120 a notch, `user32::take_wheel`; turns unread for 0.5 s are dropped). `BW_INPUT`
+takes `wheel@<notches>`. The main window (`user32` `main`, input target) is the
 first top-level window without WS_DISABLED: QMixer creates a hidden, disabled one first.
 The window's close button and Alt+F4 send WM_SYSCOMMAND SC_CLOSE (the game's window procedure
 0x7dbf30 ignores WM_CLOSE); the game only sets a flag (0xe8504c) the world's loop reads, so
