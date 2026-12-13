@@ -359,6 +359,44 @@ pub fn stream_stop() {
     mixer().stream = None;
 }
 
+/// BW_DS_LOG=1: buffers made, and how often the mix clipped (every 5 s).
+fn ds_log() -> bool {
+    static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *T.get_or_init(|| std::env::var_os("BW_DS_LOG").is_some())
+}
+
+/// BW_DS_RAW=file: the mix as it goes out, 32-bit float stereo at the device's rate.
+fn raw_out() -> Option<&'static Mutex<std::fs::File>> {
+    static F: std::sync::OnceLock<Option<Mutex<std::fs::File>>> = std::sync::OnceLock::new();
+    F.get_or_init(|| std::env::var("BW_DS_RAW").ok().and_then(|p| std::fs::File::create(p).ok()).map(Mutex::new)).as_ref()
+}
+
+/// Debug output of a mixed block: clip counts (BW_DS_LOG), the raw file (BW_DS_RAW).
+fn debug_out(buf: &[[f32; 2]], rate: u32) {
+    if ds_log() {
+        static STATS: Mutex<(u64, u64, f32)> = Mutex::new((0, 0, 0.0));
+        let mut s = STATS.lock().unwrap_or_else(|e| e.into_inner());
+        for f in buf {
+            for &x in f {
+                s.2 = s.2.max(x.abs());
+                if x.abs() > 1.0 {
+                    s.1 += 1;
+                }
+            }
+        }
+        s.0 += buf.len() as u64;
+        if s.0 >= 5 * rate as u64 {
+            log!("audio: {} of {} samples clipped, peak {:.2}", s.1, 2 * s.0, s.2);
+            *s = (0, 0, 0.0);
+        }
+    }
+    if let Some(f) = raw_out() {
+        use std::io::Write;
+        let bytes: Vec<u8> = buf.iter().flatten().flat_map(|x| x.to_le_bytes()).collect();
+        let _ = f.lock().unwrap_or_else(|e| e.into_inner()).write_all(&bytes);
+    }
+}
+
 fn mixer() -> MutexGuard<'static, Mixer> {
     let mut m = MIX.lock().unwrap_or_else(|e| e.into_inner());
     if !m.started {
@@ -404,7 +442,12 @@ fn start_output() {
                 cfg,
                 move |out: &mut [T], _: &cpal::OutputCallbackInfo| {
                     buf.resize(out.len() / ch, [0.0; 2]);
-                    MIX.lock().unwrap_or_else(|e| e.into_inner()).mix(&mut buf);
+                    let rate = {
+                        let mut m = MIX.lock().unwrap_or_else(|e| e.into_inner());
+                        m.mix(&mut buf);
+                        m.out_rate
+                    };
+                    debug_out(&buf, rate);
                     for (frame, s) in out.chunks_mut(ch).zip(&buf) {
                         for (k, o) in frame.iter_mut().enumerate() {
                             let v = if k < 2 { s[k] } else { 0.0 };
@@ -501,6 +544,10 @@ fn ds_create_sound_buffer(c: &mut Cpu) -> u32 {
     let fmt = if wfx != 0 { Format::read(wfx) } else { Format { rate: 22050, channels: 2, bits: 16 } };
     if !primary && (bytes == 0 || wfx == 0) {
         return DSERR_INVALIDPARAM;
+    }
+    if ds_log() {
+        let tag = if wfx != 0 { m.rd16(wfx) } else { 0 };
+        log!("CreateSoundBuffer flags {flags:#x} bytes {bytes} tag {tag} {} Hz {} ch {} bits", fmt.rate, fmt.channels, fmt.bits);
     }
     let data = if primary { 0 } else { alloc(bytes) };
     if !primary && fmt.bits == 8 {
@@ -695,6 +742,11 @@ fn b_lock(c: &mut Cpu) -> u32 {
         let off = if flags & 1 != 0 { v.cursors(rate).1 } else { off % v.bytes };
         let bytes = if flags & 2 != 0 { v.bytes } else { bytes.min(v.bytes) };
         let first = bytes.min(v.bytes - off);
+        if ds_log() {
+            let t = super::kernel32::ms_since_start();
+            let (play, write) = v.cursors(rate);
+            log!("Lock {t} off {off} bytes {bytes} play {play} write {write} of {} flags {flags:#x}", v.bytes);
+        }
         let m = mem();
         m.wr32(p1, v.data + off);
         m.wr32(n1, first);

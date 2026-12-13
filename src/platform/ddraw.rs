@@ -88,7 +88,8 @@ fn dd() -> MutexGuard<'static, DirectDraw> {
 
 fn trace() -> bool {
     static T: OnceLock<bool> = OnceLock::new();
-    *T.get_or_init(|| std::env::var_os("BW_DD_LOG").is_some())
+    // also within BW_D3D_LOG's time window, in order with the draws
+    *T.get_or_init(|| std::env::var_os("BW_DD_LOG").is_some()) || super::d3d::trace()
 }
 
 /// BW_DD_WATCH=<surface, hex>: what is done to that surface, with the caller.

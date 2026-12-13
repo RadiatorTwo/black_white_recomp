@@ -301,7 +301,12 @@ pub extern "C" fn rt_cpuid(cpu: *mut Cpu) {
     // its Pentium path, never the SSE one (family 6/15 only)
     match c.r[EAX] {
         0 => c.r[..4].copy_from_slice(&[1, 0x756e6547, 0x6c65746e, 0x49656e69]),
-        _ => c.r[..4].copy_from_slice(&[0x543, 0, 0, 0x0080_8111]),
+        // BW_NO_MMX=1: without MMX (to compare the plain paths)
+        _ => {
+            static NO_MMX: OnceLock<bool> = OnceLock::new();
+            let mmx = if *NO_MMX.get_or_init(|| std::env::var_os("BW_NO_MMX").is_some()) { 0 } else { 0x0080_0000 };
+            c.r[..4].copy_from_slice(&[0x543, 0, 0, 0x0000_8111 | mmx]);
+        }
     }
 }
 

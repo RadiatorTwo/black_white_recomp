@@ -39,13 +39,14 @@ pub const IID_D3D7: u32 = 0xf504_9e77;
 /// IID_IDirect3DHALDevice {84E63DE0-46AA-11CF-816F-0000C020156E}
 const HAL_GUID: [u32; 4] = [0x84e6_3de0, 0x11cf_46aa, 0xc000_6f81, 0x6e15_20c0];
 
-fn trace() -> bool {
-    static T: OnceLock<(bool, Option<u32>)> = OnceLock::new();
-    // BW_D3D_LOG_AT=<ms>: only the draws of 300 ms from then on (a few frames)
-    let (on, at) = *T.get_or_init(|| {
-        (std::env::var_os("BW_D3D_LOG").is_some(), std::env::var("BW_D3D_LOG_AT").ok().and_then(|v| v.parse().ok()))
+pub fn trace() -> bool {
+    // BW_D3D_LOG_AT=<ms>: only the draws of 300 ms (BW_D3D_LOG_MS) from then on (a few frames)
+    static T: OnceLock<(bool, Option<u32>, u32)> = OnceLock::new();
+    let (on, at, ms) = *T.get_or_init(|| {
+        let n = |k| std::env::var(k).ok().and_then(|v| v.parse().ok());
+        (std::env::var_os("BW_D3D_LOG").is_some(), n("BW_D3D_LOG_AT"), n("BW_D3D_LOG_MS").unwrap_or(300))
     });
-    on && at.is_none_or(|at| (at..at + 300).contains(&super::kernel32::ms_since_start()))
+    on && at.is_none_or(|at| (at..at + ms).contains(&super::kernel32::ms_since_start()))
 }
 
 pub fn new_d3d7() -> u32 {
@@ -253,6 +254,9 @@ fn dev_clear(c: &mut Cpu) -> u32 {
     let (n, rects, flags, color, z) = (arg(c, 1), arg(c, 2), arg(c, 3), arg(c, 4), f32::from_bits(arg(c, 5)));
     let m = mem();
     let rects: Vec<[i32; 4]> = (0..n).map(|k| rects + 16 * k).map(|p| [0, 4, 8, 12].map(|o| m.rd32(p + o) as i32)).collect();
+    if trace() {
+        log!("Clear {rects:?} flags {flags:#x} colour {color:08x} z {z}");
+    }
     with_render(|r, st, gl| r.clear(gl, st.viewport, &rects, flags, color, z));
     OK
 }
@@ -312,8 +316,14 @@ fn apply(ch: Change) {
             }
         }
         Change::Tss(stage, k, v) => {
-            if let Some(s) = st.tss.get_mut(stage).and_then(|t| t.get_mut(k)) {
-                *s = v;
+            if let Some(t) = st.tss.get_mut(stage) {
+                if k == TSS_ADDRESS {
+                    t[TSS_ADDRESSU] = v;
+                    t[TSS_ADDRESSV] = v;
+                }
+                if let Some(s) = t.get_mut(k) {
+                    *s = v;
+                }
             }
         }
         Change::Tex(stage, t) => {
@@ -452,11 +462,18 @@ fn dev_set_texture_stage_state(c: &mut Cpu) -> u32 {
     if recorded(Change::Tss(stage, k, v)) {
         return OK;
     }
-    STATE.with_borrow_mut(|st| {
-        if let Some(s) = st.tss.get_mut(stage).and_then(|t| t.get_mut(k)) {
-            *s = v;
+    let old = STATE.with_borrow_mut(|st| {
+        let t = st.tss.get_mut(stage)?;
+        if k == TSS_ADDRESS {
+            // D3DTSS_ADDRESS sets both U and V
+            t[TSS_ADDRESSU] = v;
+            t[TSS_ADDRESSV] = v;
         }
+        t.get_mut(k).map(|s| std::mem::replace(s, v))
     });
+    if trace() && old.is_some_and(|o| o != v) {
+        log!("stage {stage} state {k} = {v:#x}");
+    }
     OK
 }
 
@@ -585,8 +602,10 @@ const TSS_COLORARG2: usize = 3;
 const TSS_ALPHAOP: usize = 4;
 const TSS_ALPHAARG1: usize = 5;
 const TSS_ALPHAARG2: usize = 6;
+const TSS_ADDRESS: usize = 12;
 const TSS_ADDRESSU: usize = 13;
 const TSS_ADDRESSV: usize = 14;
+const TSS_BORDERCOLOR: usize = 15;
 const TSS_MAGFILTER: usize = 16;
 const TSS_MINFILTER: usize = 17;
 
@@ -851,7 +870,9 @@ void main() {
     vec2 at = uv + o.x * ux + o.y * uy;
     vec2 m = clamp(floor(g + 0.5), lo, hi) - g;
     vec4 t = textured == 0 ? vec4(1.0) : bounds.x > -1e29 ? flat_texel(at, uv + m.x * ux + m.y * uy) : texture(tex, at);
-    vec4 c = clamp(vec4(op(color_op, t).rgb, op(alpha_op, t).a), 0.0, 1.0);
+    // a stage without a texture passes the colour on (as Wine does): the game's fade quad
+    // (black, alpha 0, alpha op "texture") is to be invisible, not opaque black
+    vec4 c = textured == 0 ? diffuse : clamp(vec4(op(color_op, t).rgb, op(alpha_op, t).a), 0.0, 1.0);
     if (add_specular != 0) c.rgb = min(c.rgb + specular.rgb, 1.0);
     if (!passes(c.a)) discard;
     // fog: 1 vertex, 2 exponential, 3 exponential squared, 4 linear (start, end, density)
@@ -2232,7 +2253,19 @@ fn draw(kind: u32, fvf: u32, verts: u32, n: u32, seq: &[u32]) {
             }
         }
         let full = STATE.with_borrow(|st| (st.tss[0][..8].to_vec(), st.tss[1][..8].to_vec(), st.rs[RS_ALPHATESTENABLE], st.rs[RS_ZWRITEENABLE], st.rs[RS_TEXTUREFACTOR]));
-        log!("draw {kind} fvf {fvf:#x} {} vertices ({black} black) box {lo:?}-{hi:?}, texture/ops/blend {st:x?} tss/at/zw/tf {full:x?}", vs.len());
+        let (mut ulo, mut uhi) = ([f32::MAX; 2], [f32::MIN; 2]);
+        for v in &vs {
+            for k in 0..2 {
+                ulo[k] = ulo[k].min(v.uv[k]);
+                uhi[k] = uhi[k].max(v.uv[k]);
+            }
+        }
+        let fog = STATE.with_borrow(|st| {
+            let r = &st.rs;
+            (r[RS_FOGENABLE], r[RS_FOGTABLEMODE], r[RS_FOGCOLOR], [RS_FOGTABLESTART, RS_FOGTABLEEND, RS_FOGTABLEDENSITY].map(|k| f32::from_bits(r[k])))
+        });
+        let address = STATE.with_borrow(|st| (st.tss[0][TSS_ADDRESSU], st.tss[0][TSS_ADDRESSV], st.tss[0][TSS_BORDERCOLOR]));
+        log!("draw {kind} fvf {fvf:#x} {} vertices ({black} black) box {lo:?}-{hi:?} uv {ulo:?}-{uhi:?} address/border {address:x?}, texture/ops/blend {st:x?} tss/at/zw/tf {full:x?} fog {fog:x?}", vs.len());
         for v in vs.iter().take(if only.is_some() { usize::MAX } else { 3 }) {
             log!("  {:?} {:?} {:08x} {:08x}", v.pos, v.uv, v.diffuse, v.specular);
         }

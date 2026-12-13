@@ -21,6 +21,9 @@ struct File {
     /// the guest buffer of mmioGetInfo, and the file position its first byte came from
     buf: u32,
     buf_at: u64,
+    /// a memory file: the guest's buffer and its size. Its mmio buffer is that memory itself,
+    /// as in Windows: QMixer reads the samples straight through pchNext, past 64 KB
+    mem: Option<(u32, u32)>,
 }
 
 static FILES: Mutex<BTreeMap<u32, File>> = Mutex::new(BTreeMap::new());
@@ -48,7 +51,18 @@ fn mmio_open(c: &mut Cpu) -> u32 {
             return 0;
         }
         let (p, n) = (m.rd32(info + PCH_BUFFER), m.rd32(info + CCH_BUFFER));
-        Box::new(std::io::Cursor::new(m.slice(p, n as usize).to_vec()))
+        if std::env::var_os("BW_DS_LOG").is_some() {
+            let b = m.slice(p, n.min(48) as usize);
+            log!("mmioOpenA memory {p:#x} {n} bytes: {:02x?}", b);
+        }
+        if let Ok(dir) = std::env::var("BW_MMIO_DUMP") {
+            let _ = std::fs::write(format!("{dir}/{p:08x}-{n}.wav"), m.slice(p, n as usize));
+        }
+        let f = Box::new(std::io::Cursor::new(m.slice(p, n as usize).to_vec()));
+        let mut t = files();
+        let h = t.keys().next_back().map_or(0x4d00, |k| k + 4);
+        t.insert(h, File { f, buf: 0, buf_at: 0, mem: Some((p, n)) });
+        return h;
     } else {
         let name = cstr(name_p);
         if flags & 3 != 0 {
@@ -67,14 +81,14 @@ fn mmio_open(c: &mut Cpu) -> u32 {
     };
     let mut t = files();
     let h = t.keys().next_back().map_or(0x4d00, |k| k + 4);
-    t.insert(h, File { f, buf: 0, buf_at: 0 });
+    t.insert(h, File { f, buf: 0, buf_at: 0, mem: None });
     h
 }
 
 fn mmio_close(c: &mut Cpu) -> u32 {
     match files().remove(&arg(c, 0)) {
         Some(f) => {
-            if f.buf != 0 {
+            if f.buf != 0 && f.mem.is_none() {
                 super::free(f.buf);
             }
             0
@@ -185,6 +199,23 @@ const HMMIO: u32 = 68;
 /// Fill the file's buffer from file position `at` and describe it in the MMIOINFO at `info`.
 fn fill(f: &mut File, h: u32, info: u32, at: u64) {
     let m = mem();
+    if let Some((p, n)) = f.mem {
+        let at = at.min(n as u64) as u32;
+        let _ = f.f.seek(SeekFrom::Start(at as u64));
+        f.buf = p;
+        f.buf_at = 0;
+        m.slice(info, 72).fill(0);
+        m.wr32(info + 4, fourcc(b"MEM "));
+        m.wr32(info + CCH_BUFFER, n);
+        m.wr32(info + PCH_BUFFER, p);
+        m.wr32(info + PCH_NEXT, p + at);
+        m.wr32(info + PCH_END_READ, p + n);
+        m.wr32(info + PCH_END_WRITE, p + n);
+        m.wr32(info + BUF_OFFSET, 0);
+        m.wr32(info + DISK_OFFSET, n);
+        m.wr32(info + HMMIO, h);
+        return;
+    }
     if f.buf == 0 {
         f.buf = alloc(BUF_SIZE);
     }

@@ -171,7 +171,12 @@ DDSD_LINEARSIZE) and decompresses on such a blit (`dxt.rs`, `pack`). Without tha
 recorded in `d3d.rs` (the game makes some per render mode). QueryInterface for
 IDirect3DTexture2 is refused: the game only releases it (0x85e04f). Tools: `BW_DD_WATCH=<surface>`
 logs what is done to a surface with the caller; `BW_D3D_LOG=all BW_D3D_LOG_AT=<ms>` logs the
-draws of 300 ms (with screen box and stage states); `BW_D3D_DUMP=<folder>` writes every
+draws, clears and DirectDraw blits of 300 ms (`BW_D3D_LOG_MS`; with screen box, stage and
+fog states). A stage without a texture passes the diffuse colour on (as Wine does): the
+cut-scene fade quad (black, alpha 0, alpha op SELECTARG1 texture, no texture) made the
+picture black after "Skip straight to the Creature select" while it counted as white.
+D3DTSS_ADDRESS (12) sets ADDRESSU and ADDRESSV: the creatures' shadows (32x32 textures made
+every frame, UVs beyond 0..1) set CLAMP with it and were tiled over the ground before; `BW_D3D_DUMP=<folder>` writes every
 texture upload as PNG (alpha 0 magenta).
 
 How far it runs (2026-11-05): the start-up videos play (Bink), the game loads in ~5 s and
@@ -193,7 +198,14 @@ IKsPropertySet is refused (quietly). LHaudiodllR reads its sounds with mmio from
 (mmioOpenA without a name, MMIOINFO `MEM `: `winmm.rs` copies the buffer). Confirmed by ear
 2026-12-13. waveOut is one device playing into the mixer's stream
 (`waveout.rs`, from recomp_kit, PCM only); binkw32 plays through DirectSound in practice.
-waveIn has no device (wearasr, the speech input, finds no microphone). `BW_TRACE_FILES=1` logs every file opened. `BW_COUNT=<file>` showed
+A memory file's mmio buffer is the guest's memory itself (as in Windows):
+QMixer reads a sound's samples straight through MMIOINFO.pchNext for the whole data chunk;
+with a 64 KB copy everything after it was heap bytes (loud hiss in the world, 2026-12-13).
+The sounds are PCM WAVs inside the `.sad` banks; InGame.sad's music is MPEG Layer II (tag
+0x50), decoded by LHaudiodllR itself (0x10110910), not by ACM. Sound tools: `BW_DS_LOG=1`
+(buffers, locks with cursors, memory files, clipping every 5 s), `BW_DS_RAW=<file>` (the mix
+as 32-bit float stereo at the device rate), `BW_MMIO_DUMP=<folder>` (memory files as .wav),
+`BW_NO_MMX=1` (CPUID without MMX). waveIn has no device (wearasr, the speech input, finds no microphone). `BW_TRACE_FILES=1` logs every file opened. `BW_COUNT=<file>` showed
 which game functions ran (useful to check a parser's callbacks). `IDirectDrawSurface7::QueryInterface(IID_IDirect3DTexture2)` is asked for
 every texture and refused (warnings), apparently without harm.
 
