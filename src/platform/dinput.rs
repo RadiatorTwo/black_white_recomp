@@ -242,6 +242,20 @@ fn mouse_state(out: u32, size: u32) -> u32 {
     DI_OK
 }
 
+/// The game's "the mouse has a wheel" flag (its input object 0xe85204, +0x44). The game sets it
+/// only when DirectInput first reports a wheel turn (0x7e4810), but a profile's default keys
+/// (0x46f890: wheel up and down, the middle button) need it earlier, at the name login: a new
+/// profile got none of them. Set when the game acquires the mouse (0x7e48c0, at its start).
+const HAS_WHEEL: u32 = 0xe8_5248;
+
+/// Acquire: the mouse tells the game it has a wheel (`HAS_WHEEL`).
+fn acquire(c: &mut Cpu) -> u32 {
+    if mem().rd32(arg(c, 0) + 8) == MOUSE {
+        mem().wr32(HAS_WHEEL, 1);
+    }
+    DI_OK
+}
+
 /// GetDeviceState(size, out): the keyboard or the mouse.
 fn get_device_state(c: &mut Cpu) -> u32 {
     let (d, size, out) = (arg(c, 0), arg(c, 1), arg(c, 2));
@@ -259,7 +273,7 @@ static DEVICE: &[Import] = &[
     ("IDirectInputDevice2A::EnumObjects", 4, ok),
     ("IDirectInputDevice2A::GetProperty", 3, not_impl),
     ("IDirectInputDevice2A::SetProperty", 3, ok),
-    ("IDirectInputDevice2A::Acquire", 1, ok),
+    ("IDirectInputDevice2A::Acquire", 1, acquire),
     ("IDirectInputDevice2A::Unacquire", 1, ok),
     ("IDirectInputDevice2A::GetDeviceState", 3, get_device_state),
     ("IDirectInputDevice2A::GetDeviceData", 5, get_device_data),

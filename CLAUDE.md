@@ -208,7 +208,12 @@ default case, table 0x7dc894); in play, 0x7e4810 reads the system mouse's DIMOUS
 adds lZ to the zoom counter 0xe85300 (callers 0x44f9e8, 0x4528a3, 0x54d858, 0x5f8efd,
 0x5f95dc; not in the menus or the creature select). `dinput.rs` reports the wheel's turns
 there (120 a notch, `user32::take_wheel`; turns unread for 0.5 s are dropped). `BW_INPUT`
-takes `wheel@<notches>`. The main window (`user32` `main`, input target) is the
+takes `wheel@<notches>`. Key bindings live per profile in HKCU `...\LHMultiplayer\Profiles\<name>`
+(`Key <n> Primary`, `Primary Mod`, `Mouse Button`; loaded by 0x4713d0 through LHMultiplayerR's
+LHNetGetCurrentProfileUlong, LHLogR's RegEnumValueA). A profile without them gets the defaults
+of 0x46f890, whose wheel and middle-button bindings depend on the "mouse has a wheel" flag
+0xe85248 that only 0x7e4810 sets: `dinput.rs` sets it at the mouse's Acquire (new profiles had
+no wheel zoom before; the game's own "reset" gave it once the wheel had turned). The main window (`user32` `main`, input target) is the
 first top-level window without WS_DISABLED: QMixer creates a hidden, disabled one first.
 The window's close button and Alt+F4 send WM_SYSCOMMAND SC_CLOSE (the game's window procedure
 0x7dbf30 ignores WM_CLOSE); the game only sets a flag (0xe8504c) the world's loop reads, so
