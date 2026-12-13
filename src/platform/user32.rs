@@ -308,6 +308,7 @@ fn write_msg(p: u32, m: &Msg) {
 fn peek_message(c: &mut Cpu) -> u32 {
     let (p, min, max, flags) = (arg(c, 0), arg(c, 2), arg(c, 3), arg(c, 4));
     poll(Duration::ZERO);
+    super::display::apply_screen(c);
     match take_hooked(c, min, max, flags & 1 != 0) {
         Some(m) => {
             write_msg(p, &m);

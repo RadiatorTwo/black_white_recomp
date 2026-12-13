@@ -110,7 +110,8 @@ pub fn window_sizes(display: (u32, u32)) -> Vec<Option<(u32, u32)>> {
     sizes_for(display, display::chosen())
 }
 
-fn sizes_for(display: (u32, u32), chosen: Option<(u32, u32)>) -> Vec<Option<(u32, u32)>> {
+/// The same for a chosen size given (the launcher, which reads it from the file itself).
+pub fn sizes_for(display: (u32, u32), chosen: Option<(u32, u32)>) -> Vec<Option<(u32, u32)>> {
     let mut v = vec![None];
     v.extend(SIZES.iter().filter(|&&(w, h)| w <= display.0 && h <= display.1).map(|&z| Some(z)));
     for z in [Some(display), chosen] {

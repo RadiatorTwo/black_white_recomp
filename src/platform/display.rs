@@ -61,6 +61,38 @@ pub fn game_size() -> (u32, u32) {
     (w.max(640) & !1, h.max(480) & !1)
 }
 
+/// A new game screen asked for by the menu (w << 16 | h, 0: none), set up after the game's
+/// next Flip or at its next PeekMessageA (`apply_screen`), in its own thread between frames.
+static PENDING: AtomicU32 = AtomicU32::new(0);
+
+/// Ask for the game's screen to be set up again at `game_size` (the menu changed it).
+pub fn request_screen() {
+    let (w, h) = game_size();
+    PENDING.store(w << 16 | h, Ordering::Relaxed);
+}
+
+/// The game's display object (0xe85050) and its SetMode(width, height, depth) (0x7ddc40, a
+/// thiscall): what the game's own command for a new screen mode calls (0x7e8e8a, case 1 of
+/// 0x7e8e20), and its start with ScreenW/H/D (0x64306a). It makes the surfaces and the Direct3D
+/// device again at the new size.
+const DISPLAY_OBJECT: u32 = 0xe8_5050;
+const SET_MODE: u32 = 0x7d_dc40;
+
+/// A screen asked for by the menu, set up now (called where the game polls its messages).
+pub fn apply_screen(c: &mut crate::rt::Cpu) {
+    let v = PENDING.swap(0, Ordering::Relaxed);
+    if v == 0 {
+        return;
+    }
+    let (w, h) = (v >> 16, v & 0xffff);
+    super::log!("screen: {w}x{h}x{} without a restart", colour_depth());
+    let saved = c.r;
+    c.r[crate::rt::ECX] = DISPLAY_OBJECT;
+    let ok = super::guest_call(c, SET_MODE, &[w, h, colour_depth()]);
+    c.r = saved;
+    super::log!("screen: SetMode gave {ok:#x}");
+}
+
 /// The saved fullscreen choice.
 pub fn fullscreen() -> bool {
     advapi32::value("", "Fullscreen").is_some_and(|(_, d)| d.first().is_some_and(|&b| b != 0))

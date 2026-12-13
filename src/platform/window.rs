@@ -787,6 +787,12 @@ impl App {
                 if let Some((w, h)) = size.filter(|_| win.fullscreen().is_none()) {
                     let _ = win.request_inner_size(winit::dpi::PhysicalSize::new(w, h));
                 }
+                // BW_HOT_SCREEN=1 (experimental): the game's screen too, after its next Flip;
+                // else at its next start. The game draws at the new size then, but crashes in its
+                // texture code soon after (0x837df0): not yet for players
+                if std::env::var_os("BW_HOT_SCREEN").is_some() {
+                    super::display::request_screen();
+                }
             }
         }
     }

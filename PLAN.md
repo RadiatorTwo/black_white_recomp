@@ -2,6 +2,10 @@
 
 ## Done
 
+- 2026-12-13: Launcher tab Display: Fullscreen, Resolution, Colour depth, Anti-aliasing, the
+  game's F10 settings, written straight into `registry.txt`. Resolution without a restart:
+  started (`BW_HOT_SCREEN=1`), crashes in the texture code after the switch (CLAUDE.md).
+
 - 2026-12-13: Modernisation, step 2: 32-bit colour. Menu row "Colour depth" (16/32, default
   32, REG_DWORD `ColourDepth`) gives the game its ScreenD (read at start with ScreenW/H, its
   default 16); DirectDraw offers 16- and 32-bit modes, the screen at 32 bits is X8R8G8B8
@@ -10,8 +14,8 @@
 - 2026-12-13: Modernisation, step 1: the port's settings menu (F10, from recomp_kit) with
   Fullscreen, Resolution, Anti-aliasing; the game stands still while it is open. The
   resolution is the game's own screen (BWSetup ScreenW/ScreenH), wide sizes natively wide.
-  Open: resolution in the launcher; a change of resolution without restart; the detail
-  level (detailidx) as a setting.
+  Open: a change of resolution without restart (crash after SetMode); the detail level
+  (detailidx) as a setting.
 
 - 2026-12-13: Launcher (`launcher/`, egui): CD image + patch 1.20 + patch 1.42 chosen or
   found, links to the patches, installation (tested: from the launcher's own folder, RTPatch

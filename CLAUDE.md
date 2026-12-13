@@ -243,7 +243,16 @@ menus at any size, 16:9 included (natively wide, nothing stretched): a change ta
 the next start, the window resizes at once. Colour depth (menu, `display::colour_depth`,
 default 32) is the game's ScreenD in the same key (its own default 16): DirectDraw offers 16-
 and 32-bit modes, the screen at 32 bits is X8R8G8B8 (`ddraw::screen_format`). Never read the
-registry while `advapi32::reg()` is locked (`open` reads the settings first): it deadlocks. `Gl::hold` shows a copy of Direct3D's picture
+registry while `advapi32::reg()` is locked (`open` reads the settings first): it deadlocks.
+The launcher's Display tab sets the same four values straight in `registry.txt`
+(`launcher/src/display.rs`, read and written each time).
+Resolution without a restart (experimental, `BW_HOT_SCREEN=1`): the game's display object
+0xe85050 has SetMode(w, h, depth) 0x7ddc40 (thiscall; called at start 0x64306a, and by case 1
+of the config script's command dispatcher 0x7e8e20, with FullScreen 0x7dd0d0 before it). It
+releases the textures (0x87fc60 -> 0x82b570), sets up again (0x7ddcb0) and restores them
+(0x87fc50 -> 0x82b3c0). `display::apply_screen` calls it after a Flip (the game polls no
+messages on its own thread): the next pictures are right at the new size, then the game
+crashes reading 0 in its texture code (0x837df0, after a CloseHandle in 0x7bc860). Open. `Gl::hold` shows a copy of Direct3D's picture
 (the game draws the next one into the same texture at once: the menu showed it black).
 
 Tools: `examples/dis.rs <folder> <addr|all>` (an address inside a function shows that

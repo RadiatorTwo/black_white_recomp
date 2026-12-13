@@ -1047,7 +1047,10 @@ fn s_flip(c: &mut Cpu) -> u32 {
         super::d3d::show(stamp);
     } else {
         present(&d);
+        drop(d);
     }
+    // after a whole picture: a new screen the menu asked for
+    super::display::apply_screen(c);
     OK
 }
 

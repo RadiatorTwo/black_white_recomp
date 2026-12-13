@@ -13,6 +13,7 @@
 //! one and none next to it: a development build).
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod display;
 mod saves;
 mod theme;
 
@@ -417,6 +418,74 @@ impl App {
         }
     }
 
+    /// The game's display settings (as in its F10 menu), saved in its registry file at once.
+    fn display_tab(&mut self, ui: &mut egui::Ui) {
+        use black_white_recomp::platform::{display as game, options};
+        theme::section(ui, "Display");
+        theme::note(ui, "The same settings as in the game's F10 menu. Resolution and colour depth are the game's own screen.");
+        if self.state != Installed::Yes {
+            theme::note(ui, "The game is not installed yet.");
+            return;
+        }
+        ui.add_space(4.0);
+        let dir = self.dir.clone();
+        let monitor = ui.ctx().input(|i| i.viewport().monitor_size.map(|s| s * i.pixels_per_point));
+        let screen = monitor.map_or((u32::MAX, u32::MAX), |s| (s.x.round() as u32, s.y.round() as u32));
+        let packed = display::get(&dir, "RenderSize").unwrap_or(0);
+        let chosen = Some((packed >> 16, packed & 0xffff)).filter(|&(w, h)| w >= 320 && h >= 200);
+        let sizes = options::sizes_for(screen, chosen);
+        let size_text = |z: &Option<(u32, u32)>| z.map_or("Auto (the window's size)".to_string(), |(w, h)| format!("{w}x{h}"));
+        let mut size = chosen;
+        let mut full = display::get(&dir, "Fullscreen").unwrap_or(0) != 0;
+        let mut depth = if display::get(&dir, "ColourDepth") == Some(16) { 16 } else { 32 };
+        let mut msaa = display::get(&dir, "Antialiasing").unwrap_or(0);
+        let row = |ui: &mut egui::Ui, label: &str, add: &mut dyn FnMut(&mut egui::Ui)| {
+            ui.horizontal(|ui| {
+                let (rect, _) = ui.allocate_exact_size(vec2(118.0, 28.0), egui::Sense::hover());
+                ui.painter().text(rect.left_center(), egui::Align2::LEFT_CENTER, label, theme::display(14.0), theme::PARCHMENT);
+                add(ui);
+            });
+        };
+        row(ui, "Fullscreen", &mut |ui| {
+            ui.checkbox(&mut full, "Borderless over the whole display");
+        });
+        row(ui, "Resolution", &mut |ui| {
+            ComboBox::from_id_salt("resolution").selected_text(size_text(&size)).width(220.0).show_ui(ui, |ui| {
+                for z in &sizes {
+                    ui.selectable_value(&mut size, *z, size_text(z));
+                }
+            });
+        });
+        row(ui, "Colour depth", &mut |ui| {
+            ComboBox::from_id_salt("depth").selected_text(format!("{depth} bit")).width(220.0).show_ui(ui, |ui| {
+                for d in game::DEPTHS {
+                    ui.selectable_value(&mut depth, d, format!("{d} bit"));
+                }
+            });
+        });
+        row(ui, "Anti-aliasing", &mut |ui| {
+            let text = |n: u32| if n == 0 { "Off".to_string() } else { format!("{n}x") };
+            ComboBox::from_id_salt("msaa").selected_text(text(msaa)).width(220.0).show_ui(ui, |ui| {
+                for n in game::MSAA_CHOICES {
+                    ui.selectable_value(&mut msaa, n, text(n));
+                }
+            });
+        });
+        let changes = [
+            ("RenderSize", size.map_or(0, |(w, h)| w << 16 | h), packed),
+            ("Fullscreen", full as u32, display::get(&dir, "Fullscreen").unwrap_or(0).min(1)),
+            ("ColourDepth", depth, if display::get(&dir, "ColourDepth") == Some(16) { 16 } else { 32 }),
+            ("Antialiasing", msaa, display::get(&dir, "Antialiasing").unwrap_or(0)),
+        ];
+        for (name, new, old) in changes {
+            if new != old
+                && let Err(e) = display::set(&dir, name, new)
+            {
+                self.say(format!("Cannot save the setting {name}: {e}"), true);
+            }
+        }
+    }
+
     fn saves_tab(&mut self, ui: &mut egui::Ui) {
         theme::section(ui, "Backups");
         theme::note(
@@ -529,7 +598,7 @@ impl eframe::App for App {
         let full = ui.max_rect();
         theme::background(ui.painter(), full);
         let inner = full.shrink2(vec2(22.0, 14.0));
-        let titles = ["Game", "Saves"];
+        let titles = ["Game", "Display", "Saves"];
         ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
             ui.add_enabled_ui(!self.busy, |ui| {
                 theme::header(ui, env!("CARGO_PKG_VERSION"));
@@ -548,6 +617,7 @@ impl eframe::App for App {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(22.0, 16.0))), |ui| {
                     egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| match self.tab {
                         0 => self.game_tab(ui),
+                        1 => self.display_tab(ui),
                         _ => self.saves_tab(ui),
                     });
                 });
