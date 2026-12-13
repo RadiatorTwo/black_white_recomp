@@ -296,12 +296,12 @@ pub extern "C" fn rt_trap(cpu: *mut Cpu, addr: u32, kind: u32) {
 
 pub extern "C" fn rt_cpuid(cpu: *mut Cpu) {
     let c = unsafe { &mut *cpu };
-    // a plain Pentium (family 5) with FPU, TSC, CX8 and CMOV, without MMX: binkw32 and QMixer
-    // then take their plain paths (they test bit 23), and the EXE's Intel maths library
-    // (0x8a2610) its Pentium path, never the SSE one (family 6/15 only)
+    // a Pentium MMX (family 5) with FPU, TSC, CX8, CMOV and MMX (bit 23, `lift/mmx.rs`):
+    // binkw32 and QMixer take their MMX paths, and the EXE's Intel maths library (0x8a2610)
+    // its Pentium path, never the SSE one (family 6/15 only)
     match c.r[EAX] {
         0 => c.r[..4].copy_from_slice(&[1, 0x756e6547, 0x6c65746e, 0x49656e69]),
-        _ => c.r[..4].copy_from_slice(&[0x543, 0, 0, 0x0000_8111]),
+        _ => c.r[..4].copy_from_slice(&[0x543, 0, 0, 0x0080_8111]),
     }
 }
 

@@ -16,6 +16,7 @@ use iced_x86::{ConditionCode, FlowControl, Instruction, Mnemonic, OpKind, Regist
 use std::collections::HashMap;
 use std::mem::offset_of;
 
+mod mmx;
 mod x87;
 
 /// Host helpers and the guest function signature, imported into each function.
@@ -93,11 +94,11 @@ pub fn unsupported(i: &Instruction) -> Option<String> {
         | Int3 | Hlt | Ud2 | Int | Into | Emms | In | Out => true,
         // port input without rep (the gameport)
         Insb | Insw | Insd => !(i.has_rep_prefix() || i.has_repe_prefix() || i.has_repne_prefix()),
-        Movd | Movq => (0..i.op_count()).all(|k| i.op_kind(k) != OpKind::Register || !i.op_register(k).is_xmm()),
+        Movd | Movq | Movntq => (0..i.op_count()).all(|k| i.op_kind(k) != OpKind::Register || !i.op_register(k).is_xmm()),
+        _ if mmx::is_mmx(m) => (0..i.op_count()).all(|k| i.op_kind(k) != OpKind::Register || !i.op_register(k).is_xmm()),
         Bswap => i.op0_register().is_gpr32(),
-        Shld | Shrd => i.op0_register().is_gpr32() || (i.op0_kind() == OpKind::Memory && i.memory_size().size() == 4),
-        Mul => i.op_count() == 1 && op_size(i, 0) != 2,
-        Imul => !(i.op_count() == 1 && op_size(i, 0) == 2),
+        Shld | Shrd | Imul => true,
+        Mul => i.op_count() == 1,
         Enter => i.immediate8_2nd() == 0,
         _ => i.condition_code() != ConditionCode::None && (i.is_jcc_short_or_near() || is_setcc(i) || is_cmovcc(i)),
     };
@@ -939,8 +940,9 @@ impl<'a, 'f> Lifter<'a, 'f> {
                 let sp = self.b.ins().iadd_imm_s(sp, -(i.immediate16() as i64));
                 self.set_reg(4, sp);
             }
-            Movd | Movq => self.mmx_move(i),
+            Movd | Movq | Movntq => self.mmx_move(i),
             Emms => {} // MMX and x87 registers are kept apart
+            _ if mmx::is_mmx(m) => self.mmx(i),
             // hardware ports: the game polls the gameport (0x201); nothing is connected
             In => {
                 let v = self.iconst(ty(op_size(i, 0)), -1i64 & ((1i64 << (8 * op_size(i, 0))) - 1));
@@ -987,7 +989,7 @@ impl<'a, 'f> Lifter<'a, 'f> {
         false
     }
 
-    /// movd/movq between MMX registers (`Cpu::mm`), general registers and memory.
+    /// movd/movq/movntq between MMX registers (`Cpu::mm`), general registers and memory.
     fn mmx_move(&mut self, i: &Instruction) {
         let n = if i.mnemonic() == Mnemonic::Movd { 4 } else { 8 };
         let mm = |r: Register| (offset_of!(Cpu, mm) + 8 * (r.number() - Register::MM0.number())) as i32;
@@ -1323,10 +1325,28 @@ impl<'a, 'f> Lifter<'a, 'f> {
                 self.iconst(I32, c)
             }
         };
-        let (x, y) = (self.rd(i, 0, 4), self.rd(i, 1, 4));
+        let n = op_size(i, 0);
+        let (x, y) = (self.rd(i, 0, n), self.rd(i, 1, n));
         let c32 = self.iconst(I32, 32);
         let inv = self.b.ins().isub(c32, k);
-        let (r, c) = if m == Mnemonic::Shld {
+        let (r, c) = if n == 2 {
+            // 16 bits (QMixer's plain mixing): the pair as one dword, shifted as a whole
+            // (counts above 16 are undefined on the CPU)
+            let (x32, y32) = (self.b.ins().uextend(I32, x), self.b.ins().uextend(I32, y));
+            if m == Mnemonic::Shld {
+                let hi = self.b.ins().ishl_imm_u(x32, 16);
+                let t = self.b.ins().bor(hi, y32);
+                let s = self.b.ins().ishl(t, k);
+                let s = self.b.ins().ushr_imm_u(s, 16);
+                (self.b.ins().ireduce(I16, s), self.b.ins().ushr(t, inv))
+            } else {
+                let hi = self.b.ins().ishl_imm_u(y32, 16);
+                let t = self.b.ins().bor(hi, x32);
+                let s = self.b.ins().ushr(t, k);
+                let k1 = self.b.ins().iadd_imm_s(k, -1);
+                (self.b.ins().ireduce(I16, s), self.b.ins().ushr(t, k1))
+            }
+        } else if m == Mnemonic::Shld {
             let (a, b) = (self.b.ins().ishl(x, k), self.b.ins().ushr(y, inv));
             let c = self.b.ins().ushr(x, inv);
             (self.b.ins().bor(a, b), c)
@@ -1412,6 +1432,21 @@ impl<'a, 'f> Lifter<'a, 'f> {
             let p = self.b.ins().imul(a, v);
             self.write_reg(Register::AX, p);
             let lo = self.b.ins().ireduce(I8, p);
+            let back = ext(self, lo);
+            let o = self.b.ins().icmp(IntCC::NotEqual, p, back);
+            self.set_flag(self.cf, o);
+            self.set_flag(self.of, o);
+        } else if n == 2 {
+            // DX:AX = AX * r/m16 (QMixer's plain mixing)
+            let a = self.read_reg(Register::AX);
+            let ext = |l: &mut Self, x: Value| if signed { l.b.ins().sextend(I32, x) } else { l.b.ins().uextend(I32, x) };
+            let (a, v) = (ext(self, a), ext(self, v));
+            let p = self.b.ins().imul(a, v);
+            let lo = self.b.ins().ireduce(I16, p);
+            let hi = self.b.ins().ushr_imm_u(p, 16);
+            let hi = self.b.ins().ireduce(I16, hi);
+            self.write_reg(Register::AX, lo);
+            self.write_reg(Register::DX, hi);
             let back = ext(self, lo);
             let o = self.b.ins().icmp(IntCC::NotEqual, p, back);
             self.set_flag(self.cf, o);

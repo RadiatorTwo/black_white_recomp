@@ -17,6 +17,7 @@ const E_NOINTERFACE: u32 = 0x8000_4002;
 const DSERR_INVALIDPARAM: u32 = 0x8007_0057;
 
 const DSBCAPS_PRIMARYBUFFER: u32 = 1;
+const DSBCAPS_CTRL3D: u32 = 0x10;
 
 #[derive(Clone, Copy)]
 struct Format {
@@ -64,6 +65,84 @@ struct Voice {
     pan: i32,
     primary: bool,
     refs: u32,
+    /// a buffer made with DSBCAPS_CTRL3D: placed relative to the listener
+    d3: Option<Sound3d>,
+}
+
+/// An IDirectSound3DBuffer's settings (DS3DBUFFER without velocity and cones, which are
+/// kept but not heard).
+#[derive(Clone, Copy)]
+struct Sound3d {
+    pos: [f32; 3],
+    min: f32,
+    max: f32,
+    /// DS3DMODE_NORMAL 0, HEADRELATIVE 1, DISABLE 2
+    mode: u32,
+    /// the rest of DS3DBUFFER as the game set it: velocity, cone angles, orientation, volume
+    rest: [u32; 9],
+}
+
+impl Default for Sound3d {
+    fn default() -> Self {
+        Sound3d { pos: [0.0; 3], min: 1.0, max: 1e9, mode: 0, rest: [0, 0, 0, 360, 360, 0, 0, 1f32.to_bits(), 0] }
+    }
+}
+
+/// The IDirectSound3DListener's settings (DS3DLISTENER).
+#[derive(Clone, Copy)]
+struct Listener {
+    pos: [f32; 3],
+    vel: [f32; 3],
+    front: [f32; 3],
+    top: [f32; 3],
+    distance: f32,
+    rolloff: f32,
+    doppler: f32,
+}
+
+const LISTENER: Listener =
+    Listener { pos: [0.0; 3], vel: [0.0; 3], front: [0.0, 0.0, 1.0], top: [0.0, 1.0, 0.0], distance: 1.0, rolloff: 1.0, doppler: 1.0 };
+
+fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+impl Sound3d {
+    /// Left and right gain of a sound here for `l` (DirectSound's rolloff: full within the
+    /// minimum distance, then min / (min + rolloff * (d - min)), no change beyond the maximum;
+    /// left/right from the side the sound is on).
+    fn gains(&self, l: &Listener) -> (f32, f32) {
+        if self.mode == 2 {
+            return (1.0, 1.0);
+        }
+        // the sound in the listener's frame (DirectSound is left-handed: right = top x front)
+        let rel = if self.mode == 1 {
+            self.pos
+        } else {
+            let d = sub(self.pos, l.pos);
+            let unit = |v: [f32; 3], or: [f32; 3]| {
+                let n = dot(v, v).sqrt();
+                if n > 1e-6 { v.map(|x| x / n) } else { or }
+            };
+            let (front, top) = (unit(l.front, [0.0, 0.0, 1.0]), unit(l.top, [0.0, 1.0, 0.0]));
+            let right = unit(cross(top, front), [1.0, 0.0, 0.0]);
+            [dot(d, right), dot(d, top), dot(d, front)]
+        };
+        let dist = dot(rel, rel).sqrt() * l.distance.max(0.0);
+        let min = (self.min * l.distance.max(0.0)).max(1e-6);
+        let d = dist.min(self.max * l.distance.max(0.0)).max(min);
+        let gain = min / (min + l.rolloff.max(0.0) * (d - min));
+        let side = if dist > 1e-6 { (rel[0] * l.distance.max(0.0) / dist).clamp(-1.0, 1.0) } else { 0.0 };
+        // full on the sound's side, down to a quarter on the other
+        let far = |s: f32| 1.0 - 0.75 * s.max(0.0);
+        (gain * far(side), gain * far(-side))
+    }
 }
 
 impl Voice {
@@ -96,13 +175,14 @@ impl Voice {
     }
 
     /// Mix into interleaved stereo frames at `out_rate`, advancing the position.
-    fn mix(&mut self, out: &mut [[f32; 2]], out_rate: u32) {
+    fn mix(&mut self, out: &mut [[f32; 2]], out_rate: u32, listener: &Listener) {
         let frames = self.frames();
         if !self.playing || self.primary || frames == 0 {
             return;
         }
         let gain = 10f32.powf(self.volume.clamp(-10000, 0) as f32 / 2000.0);
-        let (mut gl, mut gr) = (gain, gain);
+        let (l3, r3) = self.d3.map_or((1.0, 1.0), |s| s.gains(listener));
+        let (mut gl, mut gr) = (gain * l3, gain * r3);
         if self.pan > 0 {
             gl *= 10f32.powf(-self.pan.min(10000) as f32 / 2000.0);
         } else if self.pan < 0 {
@@ -144,10 +224,11 @@ struct Mixer {
     cd_gain: f32,
     out_rate: u32,
     started: bool,
+    listener: Listener,
 }
 
 static MIX: Mutex<Mixer> =
-    Mutex::new(Mixer { voices: BTreeMap::new(), data_refs: BTreeMap::new(), wave: None, stream: None, cd: None, cd_gain: 1.0, out_rate: 44100, started: false });
+    Mutex::new(Mixer { voices: BTreeMap::new(), data_refs: BTreeMap::new(), wave: None, stream: None, cd: None, cd_gain: 1.0, out_rate: 44100, started: false, listener: LISTENER });
 
 /// Samples the host gives (a video's sound), played once.
 struct Stream {
@@ -295,10 +376,10 @@ impl Mixer {
         out.fill([0.0; 2]);
         let rate = self.out_rate;
         for v in self.voices.values_mut() {
-            v.mix(out, rate);
+            v.mix(out, rate, &self.listener);
         }
         if let Some(w) = &mut self.wave {
-            w.mix(out, rate);
+            w.mix(out, rate, &self.listener);
             if !w.playing {
                 self.wave = None;
             }
@@ -375,9 +456,15 @@ fn start_output() {
 // ---- DirectSound ------------------------------------------------------------------------------
 
 fn direct_sound_create(c: &mut Cpu) -> u32 {
-    drop(mixer());
-    mem().wr32(arg(c, 1), com_new(DSOUND, 0));
+    mem().wr32(arg(c, 1), new_direct_sound());
     OK
+}
+
+/// A new IDirectSound (also CoCreateInstance's of CLSID_DirectSound, `misc.rs`: the game's
+/// LHaudiodllR makes it that way and calls Initialize).
+pub fn new_direct_sound() -> u32 {
+    drop(mixer());
+    com_new(DSOUND, 0)
 }
 
 fn direct_sound_enumerate(c: &mut Cpu) -> u32 {
@@ -396,6 +483,10 @@ fn ok(_: &mut Cpu) -> u32 {
 }
 
 fn ds_query_interface(c: &mut Cpu) -> u32 {
+    if is_ds_iid(arg(c, 1), IID_IDIRECTSOUND) {
+        mem().wr32(arg(c, 2), arg(c, 0));
+        return OK;
+    }
     let id = mem().rd32(arg(c, 1));
     log!("warn: IDirectSound::QueryInterface({id:#010x}) not supported");
     mem().wr32(arg(c, 2), 0);
@@ -422,7 +513,20 @@ fn ds_create_sound_buffer(c: &mut Cpu) -> u32 {
     }
     mx.voices.insert(
         obj,
-        Voice { data, bytes, fmt, freq: 0, pos: 0.0, playing: false, looping: false, volume: 0, pan: 0, primary, refs: 1 },
+        Voice {
+            data,
+            bytes,
+            fmt,
+            freq: 0,
+            pos: 0.0,
+            playing: false,
+            looping: false,
+            volume: 0,
+            pan: 0,
+            primary,
+            refs: 1,
+            d3: (flags & DSBCAPS_CTRL3D != 0 && !primary).then(Sound3d::default),
+        },
     );
     m.wr32(out, obj);
     OK
@@ -489,7 +593,11 @@ fn b_add_ref(c: &mut Cpu) -> u32 {
 }
 
 fn b_release(c: &mut Cpu) -> u32 {
-    let this = arg(c, 0);
+    release_voice(arg(c, 0))
+}
+
+/// One reference fewer to the buffer `this` (also through its 3D interfaces); freed at 0.
+fn release_voice(this: u32) -> u32 {
     let mut mx = mixer();
     let Some(v) = mx.voices.get_mut(&this) else { return 0 };
     v.refs = v.refs.saturating_sub(1);
@@ -661,12 +769,364 @@ fn b_stop(c: &mut Cpu) -> u32 {
     })
 }
 
-fn b_query_interface(c: &mut Cpu) -> u32 {
-    let id = mem().rd32(arg(c, 1));
-    log!("warn: IDirectSoundBuffer::QueryInterface({id:#010x}) not supported");
-    mem().wr32(arg(c, 2), 0);
-    E_NOINTERFACE
+// IIDs {279afa8x-4981-11ce-a521-0020af0be560}: the first word tells them apart
+const IID_IDIRECTSOUND: u32 = 0x279a_fa83;
+const IID_LISTENER: u32 = 0x279a_fa84;
+const IID_BUFFER: u32 = 0x279a_fa85;
+const IID_BUFFER_3D: u32 = 0x279a_fa86;
+
+fn is_ds_iid(p: u32, first: u32) -> bool {
+    let m = mem();
+    m.rd32(p) == first && m.rd32(p + 4) == 0x11ce_4981 && m.rd32(p + 8) == 0x2000_21a5 && m.rd32(p + 12) == 0x60e5_0baf
 }
+
+/// IDirectSoundBuffer::QueryInterface(this, iid, out): the buffer itself, its
+/// IDirectSound3DBuffer (a 3D buffer) or the IDirectSound3DListener (the primary buffer). Not
+/// EAX's IKsPropertySet: the game then plays without it.
+fn b_query_interface(c: &mut Cpu) -> u32 {
+    query(arg(c, 0), arg(c, 1), arg(c, 2))
+}
+
+/// QueryInterface(iid, out) of the buffer `this`, through any of its interfaces.
+fn query(this: u32, iid: u32, out: u32) -> u32 {
+    let m = mem();
+    let mut mx = mixer();
+    let Some(v) = mx.voices.get_mut(&this) else { return DSERR_INVALIDPARAM };
+    let obj = if is_ds_iid(iid, IID_BUFFER) {
+        this
+    } else if is_ds_iid(iid, IID_BUFFER_3D) && v.d3.is_some() {
+        interface(BUFFER_3D, this)
+    } else if is_ds_iid(iid, IID_LISTENER) && v.primary {
+        interface(LISTENER_3D, this)
+    } else {
+        // IKsPropertySet {31efac30-...} (EAX) is asked for and refused quietly
+        if m.rd32(iid) != 0x31ef_ac30 {
+            log!(
+                "warn: IDirectSoundBuffer::QueryInterface({:#010x}) not supported (primary {}, 3D {}, {} bytes)",
+                m.rd32(iid),
+                v.primary,
+                v.d3.is_some(),
+                v.bytes
+            );
+        }
+        m.wr32(out, 0);
+        return E_NOINTERFACE;
+    };
+    v.refs += 1;
+    m.wr32(out, obj);
+    OK
+}
+
+/// A COM object for one of a buffer's other interfaces: its word 1 is the buffer.
+fn interface(methods: &'static [Import], buffer: u32) -> u32 {
+    let obj = com_new(methods, 4);
+    mem().wr32(obj + 4, buffer);
+    obj
+}
+
+/// The buffer behind a 3D interface `this` (the first argument).
+fn owner(c: &Cpu) -> u32 {
+    mem().rd32(arg(c, 0) + 4)
+}
+
+fn i_add_ref(c: &mut Cpu) -> u32 {
+    let b = owner(c);
+    let mut mx = mixer();
+    mx.voices.get_mut(&b).map_or(0, |v| {
+        v.refs += 1;
+        v.refs
+    })
+}
+
+fn i_release(c: &mut Cpu) -> u32 {
+    release_voice(owner(c))
+}
+
+/// QueryInterface on a 3D interface: as the buffer's.
+fn i_query_interface(c: &mut Cpu) -> u32 {
+    query(owner(c), arg(c, 1), arg(c, 2))
+}
+
+fn f(c: &Cpu, n: u32) -> f32 {
+    f32::from_bits(arg(c, n))
+}
+fn rd_vec(p: u32) -> [f32; 3] {
+    let m = mem();
+    [0, 4, 8].map(|k| f32::from_bits(m.rd32(p + k)))
+}
+fn wr_vec(p: u32, v: [f32; 3]) {
+    let m = mem();
+    for (k, x) in v.iter().enumerate() {
+        m.wr32(p + 4 * k as u32, x.to_bits());
+    }
+}
+
+// ---- IDirectSound3DBuffer (settings apply at once, DS3D_DEFERRED too) ----------------------------
+
+/// Run `f` on the 3D settings of the buffer behind `this`.
+fn with_3d(c: &Cpu, f: impl FnOnce(&mut Sound3d)) -> u32 {
+    let b = owner(c);
+    let mut mx = mixer();
+    match mx.voices.get_mut(&b).and_then(|v| v.d3.as_mut()) {
+        Some(s) => {
+            f(s);
+            OK
+        }
+        None => DSERR_INVALIDPARAM,
+    }
+}
+
+/// DS3DBUFFER: size, position, velocity, inside and outside cone angle, cone orientation,
+/// cone outside volume, min distance, max distance, mode.
+fn b3_get_all(c: &mut Cpu) -> u32 {
+    let p = arg(c, 1);
+    with_3d(c, |s| {
+        let m = mem();
+        wr_vec(p + 4, s.pos);
+        for (k, w) in s.rest.iter().enumerate() {
+            m.wr32(p + 16 + 4 * k as u32, *w);
+        }
+        m.wr32(p + 52, s.min.to_bits());
+        m.wr32(p + 56, s.max.to_bits());
+        m.wr32(p + 60, s.mode);
+    })
+}
+fn b3_set_all(c: &mut Cpu) -> u32 {
+    let p = arg(c, 1);
+    with_3d(c, |s| {
+        let m = mem();
+        s.pos = rd_vec(p + 4);
+        for (k, w) in s.rest.iter_mut().enumerate() {
+            *w = m.rd32(p + 16 + 4 * k as u32);
+        }
+        s.min = f32::from_bits(m.rd32(p + 52));
+        s.max = f32::from_bits(m.rd32(p + 56));
+        s.mode = m.rd32(p + 60);
+    })
+}
+fn b3_get_position(c: &mut Cpu) -> u32 {
+    let p = arg(c, 1);
+    with_3d(c, |s| wr_vec(p, s.pos))
+}
+fn b3_set_position(c: &mut Cpu) -> u32 {
+    let v = [f(c, 1), f(c, 2), f(c, 3)];
+    with_3d(c, |s| s.pos = v)
+}
+fn b3_get_min(c: &mut Cpu) -> u32 {
+    let p = arg(c, 1);
+    with_3d(c, |s| mem().wr32(p, s.min.to_bits()))
+}
+fn b3_set_min(c: &mut Cpu) -> u32 {
+    let x = f(c, 1);
+    with_3d(c, |s| s.min = x)
+}
+fn b3_get_max(c: &mut Cpu) -> u32 {
+    let p = arg(c, 1);
+    with_3d(c, |s| mem().wr32(p, s.max.to_bits()))
+}
+fn b3_set_max(c: &mut Cpu) -> u32 {
+    let x = f(c, 1);
+    with_3d(c, |s| s.max = x)
+}
+fn b3_get_mode(c: &mut Cpu) -> u32 {
+    let p = arg(c, 1);
+    with_3d(c, |s| mem().wr32(p, s.mode))
+}
+fn b3_set_mode(c: &mut Cpu) -> u32 {
+    let x = arg(c, 1);
+    with_3d(c, |s| s.mode = x)
+}
+/// Velocity and cones are kept for the Get calls only.
+fn b3_get_velocity(c: &mut Cpu) -> u32 {
+    let p = arg(c, 1);
+    with_3d(c, |s| {
+        let m = mem();
+        for k in 0..3 {
+            m.wr32(p + 4 * k, s.rest[k as usize]);
+        }
+    })
+}
+fn b3_set_velocity(c: &mut Cpu) -> u32 {
+    let v = [arg(c, 1), arg(c, 2), arg(c, 3)];
+    with_3d(c, |s| s.rest[..3].copy_from_slice(&v))
+}
+fn b3_get_cone_angles(c: &mut Cpu) -> u32 {
+    let (a, b) = (arg(c, 1), arg(c, 2));
+    with_3d(c, |s| {
+        let m = mem();
+        if a != 0 {
+            m.wr32(a, s.rest[3]);
+        }
+        if b != 0 {
+            m.wr32(b, s.rest[4]);
+        }
+    })
+}
+fn b3_set_cone_angles(c: &mut Cpu) -> u32 {
+    let (a, b) = (arg(c, 1), arg(c, 2));
+    with_3d(c, |s| {
+        s.rest[3] = a;
+        s.rest[4] = b;
+    })
+}
+fn b3_get_cone_orientation(c: &mut Cpu) -> u32 {
+    let p = arg(c, 1);
+    with_3d(c, |s| {
+        let m = mem();
+        for k in 0..3 {
+            m.wr32(p + 4 * k, s.rest[5 + k as usize]);
+        }
+    })
+}
+fn b3_set_cone_orientation(c: &mut Cpu) -> u32 {
+    let v = [arg(c, 1), arg(c, 2), arg(c, 3)];
+    with_3d(c, |s| s.rest[5..8].copy_from_slice(&v))
+}
+fn b3_get_cone_volume(c: &mut Cpu) -> u32 {
+    let p = arg(c, 1);
+    with_3d(c, |s| mem().wr32(p, s.rest[8]))
+}
+fn b3_set_cone_volume(c: &mut Cpu) -> u32 {
+    let x = arg(c, 1);
+    with_3d(c, |s| s.rest[8] = x)
+}
+
+/// IDirectSound3DBuffer, in the SDK's order.
+static BUFFER_3D: &[Import] = &[
+    ("IDirectSound3DBuffer::QueryInterface", 3, i_query_interface),
+    ("IDirectSound3DBuffer::AddRef", 1, i_add_ref),
+    ("IDirectSound3DBuffer::Release", 1, i_release),
+    ("IDirectSound3DBuffer::GetAllParameters", 2, b3_get_all),
+    ("IDirectSound3DBuffer::GetConeAngles", 3, b3_get_cone_angles),
+    ("IDirectSound3DBuffer::GetConeOrientation", 2, b3_get_cone_orientation),
+    ("IDirectSound3DBuffer::GetConeOutsideVolume", 2, b3_get_cone_volume),
+    ("IDirectSound3DBuffer::GetMaxDistance", 2, b3_get_max),
+    ("IDirectSound3DBuffer::GetMinDistance", 2, b3_get_min),
+    ("IDirectSound3DBuffer::GetMode", 2, b3_get_mode),
+    ("IDirectSound3DBuffer::GetPosition", 2, b3_get_position),
+    ("IDirectSound3DBuffer::GetVelocity", 2, b3_get_velocity),
+    ("IDirectSound3DBuffer::SetAllParameters", 3, b3_set_all),
+    ("IDirectSound3DBuffer::SetConeAngles", 4, b3_set_cone_angles),
+    ("IDirectSound3DBuffer::SetConeOrientation", 5, b3_set_cone_orientation),
+    ("IDirectSound3DBuffer::SetConeOutsideVolume", 3, b3_set_cone_volume),
+    ("IDirectSound3DBuffer::SetMaxDistance", 3, b3_set_max),
+    ("IDirectSound3DBuffer::SetMinDistance", 3, b3_set_min),
+    ("IDirectSound3DBuffer::SetMode", 3, b3_set_mode),
+    ("IDirectSound3DBuffer::SetPosition", 5, b3_set_position),
+    ("IDirectSound3DBuffer::SetVelocity", 5, b3_set_velocity),
+];
+
+// ---- IDirectSound3DListener (one for the whole mixer) --------------------------------------------
+
+fn with_listener(f: impl FnOnce(&mut Listener)) -> u32 {
+    f(&mut mixer().listener);
+    OK
+}
+
+/// DS3DLISTENER: size, position, velocity, front, top, distance, rolloff, doppler factor.
+fn l_get_all(c: &mut Cpu) -> u32 {
+    let p = arg(c, 1);
+    with_listener(|l| {
+        wr_vec(p + 4, l.pos);
+        wr_vec(p + 16, l.vel);
+        wr_vec(p + 28, l.front);
+        wr_vec(p + 40, l.top);
+        let m = mem();
+        m.wr32(p + 52, l.distance.to_bits());
+        m.wr32(p + 56, l.rolloff.to_bits());
+        m.wr32(p + 60, l.doppler.to_bits());
+    })
+}
+fn l_set_all(c: &mut Cpu) -> u32 {
+    let p = arg(c, 1);
+    with_listener(|l| {
+        let m = mem();
+        l.pos = rd_vec(p + 4);
+        l.vel = rd_vec(p + 16);
+        l.front = rd_vec(p + 28);
+        l.top = rd_vec(p + 40);
+        l.distance = f32::from_bits(m.rd32(p + 52));
+        l.rolloff = f32::from_bits(m.rd32(p + 56));
+        l.doppler = f32::from_bits(m.rd32(p + 60));
+    })
+}
+fn l_get_f(c: &Cpu, g: fn(&Listener) -> f32) -> u32 {
+    let p = arg(c, 1);
+    with_listener(|l| mem().wr32(p, g(l).to_bits()))
+}
+fn l_get_distance(c: &mut Cpu) -> u32 {
+    l_get_f(c, |l| l.distance)
+}
+fn l_get_doppler(c: &mut Cpu) -> u32 {
+    l_get_f(c, |l| l.doppler)
+}
+fn l_get_rolloff(c: &mut Cpu) -> u32 {
+    l_get_f(c, |l| l.rolloff)
+}
+fn l_set_distance(c: &mut Cpu) -> u32 {
+    let x = f(c, 1);
+    with_listener(|l| l.distance = x)
+}
+fn l_set_doppler(c: &mut Cpu) -> u32 {
+    let x = f(c, 1);
+    with_listener(|l| l.doppler = x)
+}
+fn l_set_rolloff(c: &mut Cpu) -> u32 {
+    let x = f(c, 1);
+    with_listener(|l| l.rolloff = x)
+}
+fn l_get_orientation(c: &mut Cpu) -> u32 {
+    let (a, b) = (arg(c, 1), arg(c, 2));
+    with_listener(|l| {
+        wr_vec(a, l.front);
+        wr_vec(b, l.top);
+    })
+}
+fn l_set_orientation(c: &mut Cpu) -> u32 {
+    let (front, top) = ([f(c, 1), f(c, 2), f(c, 3)], [f(c, 4), f(c, 5), f(c, 6)]);
+    with_listener(|l| {
+        l.front = front;
+        l.top = top;
+    })
+}
+fn l_get_position(c: &mut Cpu) -> u32 {
+    let p = arg(c, 1);
+    with_listener(|l| wr_vec(p, l.pos))
+}
+fn l_set_position(c: &mut Cpu) -> u32 {
+    let v = [f(c, 1), f(c, 2), f(c, 3)];
+    with_listener(|l| l.pos = v)
+}
+fn l_get_velocity(c: &mut Cpu) -> u32 {
+    let p = arg(c, 1);
+    with_listener(|l| wr_vec(p, l.vel))
+}
+fn l_set_velocity(c: &mut Cpu) -> u32 {
+    let v = [f(c, 1), f(c, 2), f(c, 3)];
+    with_listener(|l| l.vel = v)
+}
+
+/// IDirectSound3DListener, in the SDK's order.
+static LISTENER_3D: &[Import] = &[
+    ("IDirectSound3DListener::QueryInterface", 3, i_query_interface),
+    ("IDirectSound3DListener::AddRef", 1, i_add_ref),
+    ("IDirectSound3DListener::Release", 1, i_release),
+    ("IDirectSound3DListener::GetAllParameters", 2, l_get_all),
+    ("IDirectSound3DListener::GetDistanceFactor", 2, l_get_distance),
+    ("IDirectSound3DListener::GetDopplerFactor", 2, l_get_doppler),
+    ("IDirectSound3DListener::GetOrientation", 3, l_get_orientation),
+    ("IDirectSound3DListener::GetPosition", 2, l_get_position),
+    ("IDirectSound3DListener::GetRolloffFactor", 2, l_get_rolloff),
+    ("IDirectSound3DListener::GetVelocity", 2, l_get_velocity),
+    ("IDirectSound3DListener::SetAllParameters", 3, l_set_all),
+    ("IDirectSound3DListener::SetDistanceFactor", 3, l_set_distance),
+    ("IDirectSound3DListener::SetDopplerFactor", 3, l_set_doppler),
+    ("IDirectSound3DListener::SetOrientation", 8, l_set_orientation),
+    ("IDirectSound3DListener::SetPosition", 5, l_set_position),
+    ("IDirectSound3DListener::SetRolloffFactor", 3, l_set_rolloff),
+    ("IDirectSound3DListener::SetVelocity", 5, l_set_velocity),
+    ("IDirectSound3DListener::CommitDeferredSettings", 1, ok),
+];
 
 static BUFFER: &[Import] = &[
     ("IDirectSoundBuffer::QueryInterface", 3, b_query_interface),
@@ -712,7 +1172,7 @@ fn parse_wave(p: u32, n: u32) -> Option<Voice> {
         at += 8 + ((len + 1) & !1);
     }
     let (fmt, (data, bytes)) = (fmt?, data?);
-    Some(Voice { data, bytes, fmt, freq: 0, pos: 0.0, playing: true, looping: false, volume: 0, pan: 0, primary: false, refs: 1 })
+    Some(Voice { data, bytes, fmt, freq: 0, pos: 0.0, playing: true, looping: false, volume: 0, pan: 0, primary: false, refs: 1, d3: None })
 }
 
 /// PlaySoundA(sound, module, flags): a WAVE resource, a file or a sound in memory.

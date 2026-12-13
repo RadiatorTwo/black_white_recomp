@@ -68,10 +68,16 @@ fn ret0(_: &mut Cpu) -> u32 {
     0
 }
 
-/// CoCreateInstance(clsid, outer, context, iid, out): no classes yet.
+/// CoCreateInstance(clsid, outer, context, iid, out): DirectSound only.
 fn co_create_instance(c: &mut Cpu) -> u32 {
     let (clsid, out) = (arg(c, 0), arg(c, 4));
     let m = mem();
+    // CLSID_DirectSound {47d4d946-62e8-11cf-93bc-444553540000}
+    let direct_sound = [0x47d4_d946, 0x11cf_62e8, 0x4544_bc93, 0x0000_5453];
+    if (0..4).all(|k| m.rd32(clsid + 4 * k) == direct_sound[k as usize]) {
+        m.wr32(out, super::dsound::new_direct_sound());
+        return 0;
+    }
     let guid = format!("{:08x}-{:04x}-{:04x}", m.rd32(clsid), m.rd16(clsid + 4), m.rd16(clsid + 6));
     super::log!("CoCreateInstance({guid}): class not registered");
     if out != 0 {

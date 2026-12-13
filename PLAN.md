@@ -2,6 +2,11 @@
 
 ## Done
 
+- 2026-12-13: From recomp_kit: MMX lifted (`lift/mmx.rs`, CPUID reports MMX) and waveOut
+  into the mixer (`waveout.rs`). Own: 16-bit imul/mul/shld/shrd (QMixer), DirectSound by
+  CoCreateInstance, IDirectSound3DListener / IDirectSound3DBuffer. Only the EXE's unreachable
+  SSE paths and dead bytes remain unsupported.
+
 - 2026-12-13: Patch 1.42 read straight from its NSIS installer (`nsis.rs`,
   `setup::patch_nsis`); the install example needs only the disc image and the two patch EXEs.
   Same 982 files as before (MD5).
@@ -39,7 +44,8 @@ registry values changed for the failed 1.20-installer attempt are restored (HKCU
 ## Next
 
 1. Keep running the game from the name login on.
-2. Audio: QMixer and binkw32 find no waveOut device (silent); real output later.
+2. Audio: check by ear that the game's sounds and the videos' sound play and sit right in 3D
+   (DirectSound 3D in `dsound.rs` is new and only checked for not crashing).
 3. Settings the patch 1.42 Setup.exe writes (resolution, windowed mode).
 
 ## Later

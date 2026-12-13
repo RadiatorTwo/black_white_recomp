@@ -24,6 +24,7 @@ pub mod misc;
 pub mod sample;
 pub mod small;
 pub mod user32;
+pub mod waveout;
 pub mod wide;
 pub mod window;
 pub mod winmm;
@@ -706,7 +707,7 @@ fn find_import(dll: &str, name: &str) -> Option<&'static Import> {
         "ADVAPI32.DLL" => &[advapi32::IMPORTS],
         "DDRAW.DLL" => &[ddraw::IMPORTS],
         "DSOUND.DLL" => &[dsound::IMPORTS],
-        "WINMM.DLL" => &[dsound::IMPORTS, misc::IMPORTS, winmm::IMPORTS, winmm::WAVE_IMPORTS],
+        "WINMM.DLL" => &[dsound::IMPORTS, misc::IMPORTS, winmm::IMPORTS, waveout::IMPORTS, winmm::WAVE_IMPORTS],
         "OLE32.DLL" => &[misc::IMPORTS, small::OLE32_IMPORTS],
         "DINPUT.DLL" => &[dinput::IMPORTS],
         "LHDIALOGLIB.DLL" => &[lionhead::DIALOG_IMPORTS],

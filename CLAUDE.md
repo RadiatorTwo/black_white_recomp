@@ -79,12 +79,15 @@ game's DLLs IFC22, LHLogR, LHaudiodllR, LHMultiplayerR, LHDialogLib, wearasr, bi
 ## The code (2026-11-04)
 
 `cargo run --release --example functions -- game_files/BlackWhite [--missing] [--gaps]`:
-35,025 functions, 37,591 entries, all compiled; 92 contain instructions the lifter lacks,
-none on a path that runs:
-- binkw32 (42) and QMixer (20): MMX. They test CPUID bit 23; `rt_cpuid` reports a Pentium
-  (family 5) without MMX, so they take their plain paths. The EXE uses no MMX itself (its
-  `test ..., 800000h` are object flags).
-- The EXE (24, 0x7a1400-0x7aca00 and 0x8a25d0-0x8a30a0): SSE, plus `fcmovnb` and
+34,398 functions, 36,768 entries, all compiled; 27 (all in the EXE) contain instructions the
+lifter lacks, none on a path that runs:
+- MMX is lifted (`lift/mmx.rs` from recomp_kit 2026-12-13, all of MMX plus SSE's integer
+  instructions on MMX registers, `tests/mmx.rs` against the host CPU) and `rt_cpuid` reports
+  a Pentium MMX (family 5, bit 23): binkw32 and QMixer take their MMX paths (the Bink videos
+  decode with them). The EXE uses no MMX itself (its `test ..., 800000h` are object flags).
+  QMixer's plain mixing also has 16-bit `imul r16` / `mul r16` and `shld`/`shrd r16`
+  (lifted, `tests/word.rs`).
+- The EXE (0x7a1400-0x7aca00 and 0x8a25d0-0x8a30a0): SSE, plus `fcmovnb` and
   `ldmxcsr`/`stmxcsr` there. The Intel maths library's dispatcher (0x8a2610, result in
   [0xfac840]) picks them only for family 6/15 with SSE; family 5 gets the Pentium path.
 - `mov [eax], es` / `fs` / 16-bit addressing (0x424734, 0x465fe8, 0x4a4a4a, 0x7d1a47,
@@ -149,8 +152,15 @@ device is created but never read. The main window (`user32` `main`, input target
 first top-level window without WS_DISABLED: QMixer creates a hidden, disabled one first. The
 start-up videos are skipped unless `BW_INTRO=1` (`kernel32::skipped_video`): CreateFileA and
 GetFileAttributesA both report them missing (with only CreateFileA failing, the game's
-`_access` test passes, BinkOpen fails and 0x642850 waits 25 s); waveOut/waveIn
-report no device (silent). `BW_TRACE_FILES=1` logs every file opened. `BW_COUNT=<file>` showed
+`_access` test passes, BinkOpen fails and 0x642850 waits 25 s).
+
+Sound (2026-12-13): LHaudiodllR makes its DirectSound with CoCreateInstance(CLSID_DirectSound)
+(`misc.rs`), then asks the primary buffer for IDirectSound3DListener and its sounds for
+IDirectSound3DBuffer: both in `dsound.rs` (distance rolloff and left/right from the listener's
+frame; velocity, Doppler and cones kept but not heard; DS3D_DEFERRED applied at once). EAX's
+IKsPropertySet is refused (quietly). waveOut is one device playing into the mixer's stream
+(`waveout.rs`, from recomp_kit, PCM only); binkw32 plays through DirectSound in practice.
+waveIn has no device (wearasr, the speech input, finds no microphone). `BW_TRACE_FILES=1` logs every file opened. `BW_COUNT=<file>` showed
 which game functions ran (useful to check a parser's callbacks). `IDirectDrawSurface7::QueryInterface(IID_IDirect3DTexture2)` is asked for
 every texture and refused (warnings), apparently without harm.
 

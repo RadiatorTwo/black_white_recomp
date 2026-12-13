@@ -237,8 +237,8 @@ pub const IMPORTS: &[Import] = &[
     ("mciSendCommandA", 4, super::cdaudio::mci_send_command),
 ];
 
-// ---- waveOut / waveIn: no devices yet (QMixer and binkw32 then play nothing; the game's
-// speech input, wearasr, finds no microphone)
+// ---- waveIn: no devices (the game's speech input, wearasr, finds no microphone); waveOut is
+// `waveout.rs`
 
 fn no_devices(_: &mut Cpu) -> u32 {
     0
@@ -254,18 +254,6 @@ fn invalid_handle(_: &mut Cpu) -> u32 {
 }
 
 pub const WAVE_IMPORTS: &[Import] = &[
-    ("waveOutGetNumDevs", 0, no_devices),
-    ("waveOutGetDevCapsA", 3, bad_device),
-    ("waveOutOpen", 6, no_driver),
-    ("waveOutClose", 1, invalid_handle),
-    ("waveOutPrepareHeader", 3, invalid_handle),
-    ("waveOutUnprepareHeader", 3, invalid_handle),
-    ("waveOutWrite", 3, invalid_handle),
-    ("waveOutReset", 1, invalid_handle),
-    ("waveOutPause", 1, invalid_handle),
-    ("waveOutRestart", 1, invalid_handle),
-    ("waveOutGetVolume", 2, invalid_handle),
-    ("waveOutSetVolume", 2, invalid_handle),
     ("waveInGetNumDevs", 0, no_devices),
     ("waveInGetDevCapsA", 3, bad_device),
     ("waveInOpen", 6, no_driver),
