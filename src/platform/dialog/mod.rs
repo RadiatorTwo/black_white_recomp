@@ -730,7 +730,8 @@ fn deliver(c: &mut Cpu, out: Vec<Notify>) {
     }
 }
 
-fn redraw() {
+/// Show the open dialogs in the overlay again (also after the settings menu covered them).
+pub fn redraw() {
     let mut s = stack();
     s.dirty = false;
     let img = if s.dialogs.is_empty() { None } else { Some((draw::render(&s.dialogs), OV_W as u32, OV_H as u32)) };

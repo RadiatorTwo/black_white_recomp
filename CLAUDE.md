@@ -227,6 +227,18 @@ as 32-bit float stereo at the device rate), `BW_MMIO_DUMP=<folder>` (memory file
 which game functions ran (useful to check a parser's callbacks). `IDirectDrawSurface7::QueryInterface(IID_IDirect3DTexture2)` is asked for
 every texture and refused (warnings), apparently without harm.
 
+Settings menu and resolution (2026-12-13): F10 opens the port's menu (`options.rs`, after
+recomp_kit's: page Display with Fullscreen, Resolution, Anti-aliasing; keyboard and mouse, no
+pad). While it is open `window::pump` waits in it and the game's clocks stand still
+(`kernel32::pause`, `guest_elapsed`: GetTickCount, timeGetTime, QPC, RDTSC; scripted input and
+shots keep real time). The resolution is the game's own screen: the game reads
+`HKCU\...\Black & White\BWSetup` ScreenW/ScreenH at start (0x642f49, default 800x600; patch
+1.42's Setup.exe writes them); `advapi32::open` fills them from `display::game_size` (the
+chosen size, else the window's at start, fullscreen the display's). 1.42 draws 3D, HUD and
+menus at any size, 16:9 included (natively wide, nothing stretched): a change takes effect at
+the next start, the window resizes at once. `Gl::hold` shows a copy of Direct3D's picture
+(the game draws the next one into the same texture at once: the menu showed it black).
+
 Tools: `examples/dis.rs <folder> <addr|all>` (an address inside a function shows that
 function), `examples/linear.rs <folder> <addr> [bytes]` (straight-line disassembly),
 `examples/imports.rs <exe or dll>`, `examples/exports.rs <exe or dll>`. `cargo test --release` needs no game files.

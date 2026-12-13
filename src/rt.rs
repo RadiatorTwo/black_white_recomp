@@ -310,9 +310,9 @@ pub extern "C" fn rt_cpuid(cpu: *mut Cpu) {
     }
 }
 
+/// The time stamp counter: nanoseconds of the game's time (without the settings menu's pauses).
 pub extern "C" fn rt_rdtsc(cpu: *mut Cpu) {
-    static START: OnceLock<std::time::Instant> = OnceLock::new();
-    let t = START.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64;
+    let t = crate::platform::kernel32::guest_elapsed().as_nanos() as u64;
     let c = unsafe { &mut *cpu };
     c.r[EAX] = t as u32;
     c.r[EDX] = (t >> 32) as u32;

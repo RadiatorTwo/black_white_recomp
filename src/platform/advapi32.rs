@@ -172,19 +172,36 @@ fn trace() -> bool {
     *T.get_or_init(|| std::env::var_os("BW_TRACE_REG").is_some())
 }
 
-fn reg_open_key_ex(c: &mut Cpu) -> u32 {
-    let (h, sub, out) = (arg(c, 0), arg(c, 1), arg(c, 4));
-    let mut r = reg();
-    let Some(p) = r.path(h, sub) else { return NOT_FOUND };
+/// The key patch 1.42's Setup.exe writes the game's screen into; the game reads it at start
+/// (0x642f49: ScreenW, ScreenH, default 800x600) through LHLogR's RegEnumValueA.
+const SETUP_KEY: &str = "HKEY_CURRENT_USER\\Software\\Lionhead Studios Ltd\\Black & White\\BWSetup";
+
+/// Open a key (RegOpenKeyA, RegOpenKeyExA). The setup key gets the game's screen size from our
+/// resolution setting (`display::game_size`) first, so the game draws at it: 1.42 takes any
+/// size, wide ones too (its HUD and menus place themselves by the screen's size).
+fn open(h: u32, sub: u32, out: u32) -> u32 {
+    let Some(p) = reg().path(h, sub) else { return NOT_FOUND };
     if trace() {
         log!("reg: open {p}");
     }
+    if p.eq_ignore_ascii_case(SETUP_KEY) {
+        let (w, hh) = super::display::game_size();
+        let mut r = reg();
+        let key = r.key_mut(&p);
+        key.insert("ScreenW".into(), (REG_DWORD, w.to_le_bytes().to_vec()));
+        key.insert("ScreenH".into(), (REG_DWORD, hh.to_le_bytes().to_vec()));
+    }
+    let mut r = reg();
     if !r.exists(&p) {
         return NOT_FOUND;
     }
     let k = r.open_key(p);
     mem().wr32(out, k);
     OK
+}
+
+fn reg_open_key_ex(c: &mut Cpu) -> u32 {
+    open(arg(c, 0), arg(c, 1), arg(c, 4))
 }
 
 fn reg_create_key_ex(c: &mut Cpu) -> u32 {
@@ -267,18 +284,7 @@ fn get_user_name(c: &mut Cpu) -> u32 {
 
 /// RegOpenKeyA(key, sub, &out)
 fn reg_open_key(c: &mut Cpu) -> u32 {
-    let (h, sub, out) = (arg(c, 0), arg(c, 1), arg(c, 2));
-    let mut r = reg();
-    let Some(p) = r.path(h, sub) else { return NOT_FOUND };
-    if trace() {
-        log!("reg: open {p}");
-    }
-    if !r.exists(&p) {
-        return NOT_FOUND;
-    }
-    let k = r.open_key(p);
-    mem().wr32(out, k);
-    OK
+    open(arg(c, 0), arg(c, 1), arg(c, 2))
 }
 
 /// RegCreateKeyA(key, sub, &out)

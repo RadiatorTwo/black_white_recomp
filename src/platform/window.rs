@@ -50,6 +50,8 @@ struct App {
     shift: bool,
     /// times `keep_fullscreen` had to make the window fullscreen again
     refits: u32,
+    /// the port's settings menu, while it is open (F10)
+    options: Option<super::options::Menu>,
 }
 
 struct Host {
@@ -98,6 +100,7 @@ fn with_host<R>(f: impl FnOnce(&mut Host) -> R) -> R {
                     alt: false,
                     shift: false,
                     refits: 0,
+                    options: None,
                 },
             }
         });
@@ -118,12 +121,13 @@ pub fn open(title: &str) {
     pump(Duration::ZERO);
 }
 
-/// Handle the window system's events, waiting up to `wait` for one.
+/// Handle the window system's events, waiting up to `wait` for one. While the settings menu is
+/// open (`options.rs`) it waits here: the game stands still and its clocks do not count it.
 pub fn pump(wait: Duration) {
     if !on_main() {
         return;
     }
-    with_host(|h| {
+    let closed = with_host(|h| {
         if let Some((px, w, hh)) = PENDING.lock().unwrap().take() {
             h.app.frame(&px, w, hh);
         }
@@ -140,7 +144,22 @@ pub fn pump(wait: Duration) {
             let (vk, scan) = vk_of(KeyCode::Escape).unwrap();
             h.app.input.push_back(Input::Key { vk, scan, ext: false, down, repeat: false });
         }
+        h.app.options_input();
+        if h.app.options.is_none() {
+            return false;
+        }
+        let since = std::time::Instant::now();
+        while h.app.options.is_some() {
+            let _ = h.event_loop.pump_app_events(Some(Duration::from_millis(50)), &mut h.app);            scripted(&mut h.app.input);
+            h.app.options_input();
+        }
+        super::kernel32::pause(since.elapsed());
+        true
     });
+    // the dialogs open, if any, back in the overlay
+    if closed {
+        super::dialog::redraw();
+    }
 }
 
 /// BW_INPUT="9000:click@484,303 12000:Enter 15000:Up*3000": input at fixed times (ms
@@ -417,8 +436,7 @@ pub fn show_texture(tex: glow::Texture, w: u32, h: u32, margin: f32, gamma: f32)
     }
     with_host(|host| {
         if let Some(gl) = &mut host.app.gl {
-            gl.shown = (tex, w, h, false, gamma);
-            gl.margin = margin;
+            gl.hold(tex, w, h, margin, gamma);
             host.app.draw();
         }
     });
@@ -543,21 +561,24 @@ pub fn window_size() -> (u32, u32) {
     with_host(|h| h.app.window.as_ref().map(|w| w.inner_size()).filter(|s| s.width > 0 && s.height > 0).map_or((1280, 960), |s| (s.width, s.height)))
 }
 
-/// The display the window is on: its size and the sizes of its video modes (largest first,
-/// at least 640x480).
-pub fn display_modes() -> ((u32, u32), Vec<(u32, u32)>) {
-    let none = ((1280, 960), Vec::new());
-    if !on_main() {
-        return none;
+/// The primary display's size and scale factor, as the window system's first event saw it.
+static PRIMARY: Mutex<Option<((u32, u32), f64)>> = Mutex::new(None);
+
+/// The window's size, or before it exists the size it will open with: fullscreen the display's,
+/// else 1280x960 at the display's scale.
+pub fn start_size(fullscreen: bool) -> (u32, u32) {
+    if on_main() {
+        pump(Duration::ZERO);
+        let size = with_host(|h| h.app.window.as_ref().map(|w| w.inner_size()).filter(|s| s.width > 0 && s.height > 0));
+        if let Some(s) = size {
+            return (s.width, s.height);
+        }
     }
-    with_host(|h| {
-        let Some(m) = h.app.window.as_ref().and_then(|w| w.current_monitor()) else { return none };
-        let desktop = (m.size().width, m.size().height);
-        let mut modes: Vec<(u32, u32)> = m.video_modes().map(|v| (v.size().width, v.size().height)).filter(|&(w, h)| w >= 640 && h >= 480).collect();
-        modes.sort_unstable_by(|a, b| b.cmp(a));
-        modes.dedup();
-        (desktop, modes)
-    })
+    match *PRIMARY.lock().unwrap() {
+        Some((size, _)) if fullscreen => size,
+        Some((_, scale)) => ((1280.0 * scale).round() as u32, (960.0 * scale).round() as u32),
+        None => (1280, 960),
+    }
 }
 
 /// Borderless fullscreen on the display the window is on.
@@ -568,32 +589,6 @@ fn borderless(w: &Window) -> winit::window::Fullscreen {
 /// Is the window fullscreen?
 pub fn is_fullscreen() -> bool {
     on_main() && with_host(|h| h.app.window.as_ref().is_some_and(|w| w.fullscreen().is_some()))
-}
-
-/// Borderless fullscreen on the window's display, or a window again.
-pub fn set_fullscreen(on: bool) {
-    if !on_main() {
-        return;
-    }
-    with_host(|h| {
-        if let Some(w) = &h.app.window {
-            if w.fullscreen().is_some() != on {
-                w.set_fullscreen(on.then(|| borderless(w)));
-            }
-        }
-    });
-}
-
-/// Give the window this inner size (unless it is fullscreen).
-pub fn set_window_size(w: u32, h: u32) {
-    if !on_main() {
-        return;
-    }
-    with_host(|host| {
-        if let Some(win) = host.app.window.as_ref().filter(|w| w.fullscreen().is_none()) {
-            let _ = win.request_inner_size(winit::dpi::PhysicalSize::new(w, h));
-        }
-    });
 }
 
 /// The 4:3 part in the middle of a frame of w x h, where dialogs are shown: x offset and width.
@@ -639,6 +634,11 @@ impl App {
     }
 
     fn create(&mut self, el: &ActiveEventLoop) {
+        let mut primary = PRIMARY.lock().unwrap();
+        if primary.is_none() {
+            *primary = el.primary_monitor().map(|m| ((m.size().width, m.size().height), m.scale_factor()));
+        }
+        drop(primary);
         let Some(title) = self.want.take() else { return };
         // BW_WINDOW=1920x1080: the window's starting size in pixels (tests); else the
         // resolution chosen in Preferences, else 1280x960
@@ -696,6 +696,98 @@ impl App {
         let x = ((self.cursor.x - ox) / s - m).clamp(0.0, (w as f64 - 2.0 * m).round() - 1.0);
         let y = ((self.cursor.y - oy) / s).clamp(0.0, h as f64 - 1.0);
         (x as i32, y as i32)
+    }
+
+    /// The settings menu's key opens and closes it; while it is open it takes the input, except
+    /// keys and buttons going up, the focus and the window's close (the game's).
+    fn options_input(&mut self) {
+        let was = self.options.is_some();
+        let mut changed = false;
+        let mut rest = VecDeque::new();
+        let mut actions = Vec::new();
+        // frame pixels to overlay pixels: the overlay is the frame's 4:3 middle
+        let (fw, fh) = self.gl.as_ref().map_or((640, 480), |g| ((g.shown.1 as f32 - 2.0 * g.margin).round() as u32, g.shown.2));
+        let (sx, sw) = overlay_span(fw, fh);
+        while let Some(i) = self.input.pop_front() {
+            if let Input::Key { vk: super::options::KEY, down, repeat, .. } = i {
+                if down && !repeat {
+                    self.toggle_options();
+                    changed = true;
+                }
+                continue;
+            }
+            let Some(m) = &mut self.options else {
+                rest.push_back(i);
+                continue;
+            };
+            let i = match i {
+                Input::Close => {
+                    self.options = None;
+                    rest.push_back(i);
+                    continue;
+                }
+                Input::Key { down: false, .. } | Input::Button(_, false) | Input::Focus(_) => {
+                    rest.push_back(i);
+                    continue;
+                }
+                Input::Move(x, y) => {
+                    Input::Move((x - sx as i32) * super::dialog::OV_W / sw.max(1) as i32, y * super::dialog::OV_H / fh.max(1) as i32)
+                }
+                i => i,
+            };
+            changed = true;
+            if m.input(&i, &mut actions).is_err() {
+                self.options = None;
+            }
+        }
+        self.input = rest;
+        for a in actions {
+            self.options_action(a);
+        }
+        match &self.options {
+            Some(m) if changed => {
+                let px = m.render();
+                self.set_overlay(Some(px));
+            }
+            None if was => self.set_overlay(None),
+            _ => {}
+        }
+    }
+
+    fn toggle_options(&mut self) {
+        if self.options.take().is_some() {
+            return;
+        }
+        let Some(win) = &self.window else { return };
+        let display = win.current_monitor().map_or((u32::MAX, u32::MAX), |m| (m.size().width, m.size().height));
+        self.options = Some(super::options::Menu::new(super::options::pages(), display, win.fullscreen().is_some()));
+    }
+
+    fn options_action(&mut self, a: super::options::Action) {
+        use super::options::Action;
+        let Some(win) = &self.window else { return };
+        match a {
+            Action::Fullscreen(on) => {
+                win.set_fullscreen(on.then(|| borderless(win)));
+                super::display::remember_fullscreen(on);
+            }
+            Action::Window(size) => {
+                super::display::remember_chosen(size);
+                if let Some((w, h)) = size.filter(|_| win.fullscreen().is_none()) {
+                    let _ = win.request_inner_size(winit::dpi::PhysicalSize::new(w, h));
+                }
+            }
+        }
+    }
+
+    /// The overlay (ARGB, `dialog::OV_W` x `OV_H`), drawn at once.
+    fn set_overlay(&mut self, px: Option<Vec<u32>>) {
+        if let Some(gl) = &mut self.gl {
+            let (w, h) = (super::dialog::OV_W as u32, super::dialog::OV_H as u32);
+            gl.overlay(px.as_ref().map(|p| (&p[..], w, h)));
+            self.overlay_changed = true;
+            self.draw();
+        }
     }
 }
 

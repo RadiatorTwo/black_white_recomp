@@ -23,6 +23,9 @@ pub struct Gl {
     blit: glow::Program,
     vao: glow::VertexArray,
     frame: glow::Texture,
+    /// a copy of the last picture Direct3D showed (`hold`), and the framebuffers that copy it
+    still: glow::Texture,
+    copy: [glow::Framebuffer; 2],
     overlay: glow::Texture,
     has_overlay: bool,
     video: glow::Texture,
@@ -146,10 +149,55 @@ impl Gl {
         let vao = unsafe { gl.create_vertex_array() }.expect("GL vertex array");
         let frame = texture(&gl, false);
         upload(&gl, frame, &vec![0; 640 * 480], 640, 480);
+        let still = texture(&gl, false);
+        let copy = unsafe { [gl.create_framebuffer().expect("GL framebuffer"), gl.create_framebuffer().expect("GL framebuffer")] };
         let overlay = texture(&gl, true);
         let video = texture(&gl, true);
-        let g = Gl { gl, surface, context, blit, vao, frame, overlay, has_overlay: false, video, video_rect: None, shown: (frame, 640, 480, true, 1.0), margin: 0.0 };
+        let g = Gl {
+            gl,
+            surface,
+            context,
+            blit,
+            vao,
+            frame,
+            still,
+            copy,
+            overlay,
+            has_overlay: false,
+            video,
+            video_rect: None,
+            shown: (frame, 640, 480, true, 1.0),
+            margin: 0.0,
+        };
         (win, g)
+    }
+
+    /// Show a picture something rendered into `tex` (first row at the bottom) from a copy of it:
+    /// the next picture is drawn into `tex` at once, and the window draws again in between (the
+    /// settings menu, a resize), which showed it half drawn or cleared.
+    pub fn hold(&mut self, tex: glow::Texture, w: u32, h: u32, margin: f32, gamma: f32) {
+        TOUCHED.store(true, std::sync::atomic::Ordering::Relaxed);
+        let gl = &self.gl;
+        unsafe {
+            gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+            let tw = gl.get_tex_level_parameter_i32(glow::TEXTURE_2D, 0, glow::TEXTURE_WIDTH);
+            let th = gl.get_tex_level_parameter_i32(glow::TEXTURE_2D, 0, glow::TEXTURE_HEIGHT);
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.still));
+            let sw = gl.get_tex_level_parameter_i32(glow::TEXTURE_2D, 0, glow::TEXTURE_WIDTH);
+            let sh = gl.get_tex_level_parameter_i32(glow::TEXTURE_2D, 0, glow::TEXTURE_HEIGHT);
+            if (sw, sh) != (tw, th) {
+                gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, tw, th, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
+            }
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.copy[0]));
+            gl.framebuffer_texture_2d(glow::READ_FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(tex), 0);
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.copy[1]));
+            gl.framebuffer_texture_2d(glow::DRAW_FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(self.still), 0);
+            gl.disable(glow::SCISSOR_TEST);
+            gl.blit_framebuffer(0, 0, tw, th, 0, 0, tw, th, glow::COLOR_BUFFER_BIT, glow::NEAREST);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        }
+        self.shown = (self.still, w, h, false, gamma);
+        self.margin = margin;
     }
 
     /// Show a 2D frame of 0RGB pixels.

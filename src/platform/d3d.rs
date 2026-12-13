@@ -10,7 +10,7 @@
 //! with the fixed-function pipeline of texture stage 0 (`FS`).
 //!
 //! The framebuffer has the size the picture is shown in the window (`Render::phys`; fullscreen
-//! the resolution chosen in the launcher, `display::draw_size`), the
+//! the resolution chosen in the settings menu, `display::draw_size`), the
 //! game's coordinates stay the target's (640x480): vertices go to clip space by the target's
 //! size, the GL viewport and scissor are scaled. DirectDraw's pixels are loaded at their size
 //! and stretched into it (`low`), written back shrunk. `BW_LOWRES=1`: the target's size.

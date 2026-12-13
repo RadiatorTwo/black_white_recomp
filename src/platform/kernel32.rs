@@ -753,8 +753,23 @@ pub fn start_time() -> Instant {
     *T.get_or_init(Instant::now)
 }
 
+/// Microseconds the game stood still (the settings menu open, `pause`).
+static PAUSED_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The game stood still for `d`: its clocks do not count it.
+pub fn pause(d: Duration) {
+    PAUSED_US.fetch_add(d.as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The game's time since start (GetTickCount, timeGetTime, QueryPerformanceCounter, RDTSC):
+/// the real time without the pauses. Scripted input and screenshots keep the real time.
+pub fn guest_elapsed() -> Duration {
+    let paused = Duration::from_micros(PAUSED_US.load(std::sync::atomic::Ordering::Relaxed));
+    start_time().elapsed().saturating_sub(paused)
+}
+
 pub fn ms_since_start() -> u32 {
-    start_time().elapsed().as_millis() as u32
+    guest_elapsed().as_millis() as u32
 }
 
 fn get_tick_count(_: &mut Cpu) -> u32 {
@@ -770,7 +785,7 @@ fn query_performance_frequency(c: &mut Cpu) -> u32 {
 
 fn query_performance_counter(c: &mut Cpu) -> u32 {
     let p = arg(c, 0);
-    let t = start_time().elapsed().as_micros() as u64;
+    let t = guest_elapsed().as_micros() as u64;
     mem().wr32(p, t as u32);
     mem().wr32(p + 4, (t >> 32) as u32);
     1

@@ -22,6 +22,7 @@ pub mod gl;
 pub mod kernel32;
 pub mod lionhead;
 pub mod misc;
+pub mod options;
 pub mod sample;
 pub mod small;
 pub mod user32;
