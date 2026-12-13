@@ -2,6 +2,12 @@
 
 ## Done
 
+- 2026-12-13: Modernisation, step 3: texture filter. Menu row "Texture filter" (F10) and the
+  launcher's Display tab: Original, Trilinear, Anisotropic 2x-16x (REG_DWORD `TextureFilter`,
+  default 16). Every game texture gets mipmaps at upload; where the game filters linearly,
+  GL samples LINEAR_MIPMAP_LINEAR with the chosen anisotropy. Tested into the world at
+  1920x1440: distant water and beach calm, no broken textures.
+
 - 2026-12-13: Launcher tab Display: Fullscreen, Resolution, Colour depth, Anti-aliasing, the
   game's F10 settings, written straight into `registry.txt`. Resolution without a restart:
   started (`BW_HOT_SCREEN=1`), crashes in the texture code after the switch (CLAUDE.md).

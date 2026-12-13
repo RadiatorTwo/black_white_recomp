@@ -1737,6 +1737,8 @@ impl Render {
             // v = 0 is the top row, GL's t = 0 the first row
             let px = rgba(&info, false);
             super::gl::upload(gl, t.tex, &px, info.w, info.h);
+            // always, so that a change of the texture filter never meets a texture without them
+            unsafe { gl.generate_mipmap(glow::TEXTURE_2D) };
             t.stamp = info.stamp;
             dump(surface, &px, info.w, info.h);
         }
@@ -1913,11 +1915,30 @@ impl Render {
                     3 | 4 => glow::CLAMP_TO_EDGE,
                     _ => glow::REPEAT,
                 } as i32;
-                let want = [filter(ts[TSS_MAGFILTER]), filter(ts[TSS_MINFILTER]), wrap(ts[TSS_ADDRESSU]), wrap(ts[TSS_ADDRESSV])];
-                let have = c.tex_params.entry(t).or_insert([-1; 4]);
-                for (k, name) in [glow::TEXTURE_MAG_FILTER, glow::TEXTURE_MIN_FILTER, glow::TEXTURE_WRAP_S, glow::TEXTURE_WRAP_T].into_iter().enumerate() {
+                // The port's texture filter (`display::texture_filter`): a linear minification
+                // reads the mipmaps (`texture` makes them), anisotropic as far as GL allows.
+                // Point sampling (blits, the game's own choice) stays as it is.
+                let choice = super::display::texture_filter();
+                let smooth = ts[TSS_MINFILTER] >= 2 && choice >= 1;
+                let min = if smooth { glow::LINEAR_MIPMAP_LINEAR as i32 } else { filter(ts[TSS_MINFILTER]) };
+                if c.max_aniso == 0.0 {
+                    c.max_aniso = gl.get_parameter_f32(glow::MAX_TEXTURE_MAX_ANISOTROPY).max(1.0);
+                }
+                let aniso = if smooth { (choice as f32).clamp(1.0, c.max_aniso) as i32 } else { 1 };
+                let want = [filter(ts[TSS_MAGFILTER]), min, wrap(ts[TSS_ADDRESSU]), wrap(ts[TSS_ADDRESSV]), aniso];
+                let have = c.tex_params.entry(t).or_insert([-1; 5]);
+                for (k, name) in [glow::TEXTURE_MAG_FILTER, glow::TEXTURE_MIN_FILTER, glow::TEXTURE_WRAP_S, glow::TEXTURE_WRAP_T, glow::TEXTURE_MAX_ANISOTROPY]
+                    .into_iter()
+                    .enumerate()
+                {
                     if have[k] != want[k] {
-                        gl.tex_parameter_i32(glow::TEXTURE_2D, name, want[k]);
+                        if k == 4 && c.max_aniso <= 1.0 {
+                            // no anisotropic filtering in this GL
+                        } else if k == 4 {
+                            gl.tex_parameter_f32(glow::TEXTURE_2D, name, want[k] as f32);
+                        } else {
+                            gl.tex_parameter_i32(glow::TEXTURE_2D, name, want[k]);
+                        }
                         have[k] = want[k];
                     }
                 }
@@ -2060,8 +2081,10 @@ impl Render {
 struct Cache {
     program: Option<glow::Program>,
     tex: Option<glow::Texture>,
-    /// per texture: magnification and minification filter, wrap s and t
-    tex_params: HashMap<glow::Texture, [i32; 4]>,
+    /// per texture: magnification and minification filter, wrap s and t, anisotropy
+    tex_params: HashMap<glow::Texture, [i32; 5]>,
+    /// GL's highest anisotropy (1: none; 0: not asked yet)
+    max_aniso: f32,
     /// per program: the fragment shader's uniforms
     fs: HashMap<glow::Program, FsUniforms>,
     blend: Option<Option<(u32, u32)>>,

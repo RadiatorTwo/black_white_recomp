@@ -14,6 +14,9 @@
 //!
 //! Antialiasing (`d3d.rs`: Direct3D's framebuffer multisampled) is REG_DWORD `Antialiasing`,
 //! the samples per pixel (0: off, default); `BW_MSAA=<samples>` overrides it.
+//!
+//! Texture filter is REG_DWORD `TextureFilter` (`texture_filter`, default 16: anisotropic
+//! 16x with mipmaps); `BW_TEXFILTER=<n>` overrides it.
 
 use super::{advapi32, window};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -143,4 +146,40 @@ pub fn msaa() -> u32 {
 pub fn set_msaa(samples: u32) {
     advapi32::set_value("", "Antialiasing", 4, &samples.to_le_bytes());
     MSAA.store(samples, Ordering::Relaxed);
+}
+
+static TEXTURE_FILTER: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// The texture filters offered: 0 the game's own (no mipmaps), 1 trilinear (mipmaps), 2 and
+/// up anisotropic with that many samples (mipmaps too).
+pub const TEXTURE_FILTERS: [u32; 6] = [0, 1, 2, 4, 8, 16];
+
+/// The texture filter's name in the menus.
+pub fn texture_filter_name(f: u32) -> String {
+    match f {
+        0 => "Original".into(),
+        1 => "Trilinear".into(),
+        n => format!("Anisotropic {n}x"),
+    }
+}
+
+/// The texture filter chosen (REG_DWORD `TextureFilter`, default 16; `BW_TEXFILTER=<n>`
+/// overrides it), used by `d3d.rs` where the game filters a texture linearly.
+pub fn texture_filter() -> u32 {
+    let v = TEXTURE_FILTER.load(Ordering::Relaxed);
+    if v != u32::MAX {
+        return v;
+    }
+    let v = match std::env::var("BW_TEXFILTER").ok().and_then(|v| v.parse().ok()) {
+        Some(v) => v,
+        None => advapi32::value("", "TextureFilter").and_then(|(_, d)| Some(u32::from_le_bytes(d.get(..4)?.try_into().ok()?))).unwrap_or(16),
+    };
+    TEXTURE_FILTER.store(v, Ordering::Relaxed);
+    v
+}
+
+/// Save the texture filter; used from the next draw on.
+pub fn set_texture_filter(f: u32) {
+    advapi32::set_value("", "TextureFilter", 4, &f.to_le_bytes());
+    TEXTURE_FILTER.store(f, Ordering::Relaxed);
 }

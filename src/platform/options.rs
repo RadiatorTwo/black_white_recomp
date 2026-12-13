@@ -47,7 +47,20 @@ impl Row {
 
 /// The pages of Black & White's menu.
 pub fn pages() -> Vec<Page> {
-    vec![Page { title: "Display", rows: vec![fullscreen(), window_size(), colour_depth(), anti_aliasing()] }]
+    vec![Page { title: "Display", rows: vec![fullscreen(), window_size(), colour_depth(), anti_aliasing(), texture_filter()] }]
+}
+
+fn texture_filter() -> Row {
+    Row::choice(
+        "Texture filter",
+        "Sharp, calm textures in the distance (mipmaps, anisotropic)",
+        || {
+            let c = display::TEXTURE_FILTERS;
+            let cur = c.iter().position(|&n| n == display::texture_filter()).unwrap_or(c.len() - 1);
+            (c.iter().map(|&n| display::texture_filter_name(n)).collect(), cur)
+        },
+        |k| display::set_texture_filter(display::TEXTURE_FILTERS[k]),
+    )
 }
 
 fn colour_depth() -> Row {

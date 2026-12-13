@@ -247,7 +247,13 @@ the next start, the window resizes at once. Colour depth (menu, `display::colour
 default 32) is the game's ScreenD in the same key (its own default 16): DirectDraw offers 16-
 and 32-bit modes, the screen at 32 bits is X8R8G8B8 (`ddraw::screen_format`). Never read the
 registry while `advapi32::reg()` is locked (`open` reads the settings first): it deadlocks.
-The launcher's Display tab sets the same four values straight in `registry.txt`
+Texture filter (menu and launcher, `display::texture_filter`, REG_DWORD `TextureFilter`: 0
+Original, 1 Trilinear, 2-16 anisotropic, default 16; `BW_TEXFILTER=<n>`): `d3d.rs` makes
+mipmaps for every game texture at upload (always, so a change never meets a texture without
+them) and samples LINEAR_MIPMAP_LINEAR plus TEXTURE_MAX_ANISOTROPY (clamped to GL's maximum)
+where the game's MINFILTER is linear; point sampling (blits, the game's choice) stays. The
+game gets no mip chains from `ddraw.rs` (no attached mipmap surfaces), so these are ours.
+The launcher's Display tab sets the same five values straight in `registry.txt`
 (`launcher/src/display.rs`, read and written each time).
 Resolution without a restart (experimental, `BW_HOT_SCREEN=1`): the game's display object
 0xe85050 has SetMode(w, h, depth) 0x7ddc40 (thiscall; called at start 0x64306a, and by case 1

@@ -471,7 +471,16 @@ impl App {
                 }
             });
         });
+        let mut filter = display::get(&dir, "TextureFilter").unwrap_or(16);
+        row(ui, "Textures", &mut |ui| {
+            ComboBox::from_id_salt("texfilter").selected_text(game::texture_filter_name(filter)).width(220.0).show_ui(ui, |ui| {
+                for n in game::TEXTURE_FILTERS {
+                    ui.selectable_value(&mut filter, n, game::texture_filter_name(n));
+                }
+            });
+        });
         let changes = [
+            ("TextureFilter", filter, display::get(&dir, "TextureFilter").unwrap_or(16)),
             ("RenderSize", size.map_or(0, |(w, h)| w << 16 | h), packed),
             ("Fullscreen", full as u32, display::get(&dir, "Fullscreen").unwrap_or(0).min(1)),
             ("ColourDepth", depth, if display::get(&dir, "ColourDepth") == Some(16) { 16 } else { 32 }),
