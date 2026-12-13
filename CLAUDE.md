@@ -204,7 +204,10 @@ How far it runs (2026-11-05): the start-up videos play (Bink), the game loads in
 shows the name login ("Bitte gib deinen Namen ..."), which takes mouse and keyboard. Input:
 window messages, GetAsyncKeyState and GetCursorPos (client area = screen); DirectInput's
 device is created but never read. The main window (`user32` `main`, input target) is the
-first top-level window without WS_DISABLED: QMixer creates a hidden, disabled one first. The
+first top-level window without WS_DISABLED: QMixer creates a hidden, disabled one first.
+The window's close button and Alt+F4 send WM_SYSCOMMAND SC_CLOSE (the game's window procedure
+0x7dbf30 ignores WM_CLOSE); the game only sets a flag (0xe8504c) the world's loop reads, so
+the program ends itself (registry saved) if the game still runs 2 s later (2026-12-13). The
 start-up videos (logo, pre-intro) are skipped unless `BW_INTRO=1` (`kernel32::skipped_video`;
 not `intro.bik`: entering the world plays it, and with it missing the game calls Bink with a
 NULL handle and crashes in binkw32 0x10705c90): CreateFileA and

@@ -777,7 +777,9 @@ fn run(c: &mut Cpu, mut d: Dialog, param: u32) -> u32 {
                 }
                 stack().dirty = true;
                 deliver(c, out);
-            } else if m.msg == user32::WM_CLOSE && m.hwnd == user32::main_window() {
+            } else if (m.msg == user32::WM_CLOSE || m.msg == user32::WM_SYSCOMMAND && m.wp & 0xfff0 == user32::SC_CLOSE)
+                && m.hwnd == user32::main_window()
+            {
                 // the window's close button: like Esc in the dialog
                 let mut out = Vec::new();
                 if let Some(top) = stack().dialogs.last_mut() {

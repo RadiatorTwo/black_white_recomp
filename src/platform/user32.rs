@@ -24,6 +24,8 @@ pub const WM_KILLFOCUS: u32 = 0x08;
 pub const WM_PAINT: u32 = 0x0f;
 pub const WM_CLOSE: u32 = 0x10;
 pub const WM_QUIT: u32 = 0x12;
+pub const WM_SYSCOMMAND: u32 = 0x112;
+pub const SC_CLOSE: u32 = 0xf060;
 pub const WM_ACTIVATEAPP: u32 = 0x1c;
 pub const WM_KEYDOWN: u32 = 0x100;
 pub const WM_KEYUP: u32 = 0x101;
@@ -197,7 +199,19 @@ fn poll(wait: Duration) {
                 let (x, y) = s.mouse;
                 s.queue.push_back(m(WM_MOUSEWHEEL, buttons(&s.keys) | ((n * 120) as u32) << 16, (x as u32 & 0xffff) | (y as u32) << 16));
             }
-            Input::Close => s.queue.push_back(m(WM_CLOSE, 0, 0)),
+            // the close button and Alt+F4 come as WM_SYSCOMMAND SC_CLOSE, as in Windows: the
+            // game's window procedure (0x7dbf30) takes that, not WM_CLOSE. It only sets a flag
+            // (0xe8504c) that the world's loop reads (0x54cf20, 0x555553); in the menus nothing
+            // happens. So the program ends itself if the game is still running 2 s later.
+            Input::Close => {
+                s.queue.push_back(m(WM_SYSCOMMAND, SC_CLOSE, 0));
+                std::thread::spawn(|| {
+                    std::thread::sleep(Duration::from_secs(2));
+                    super::advapi32::save();
+                    log!("window closed: quitting");
+                    std::process::exit(0)
+                });
+            }
             // The game pauses itself when it is deactivated (WM_ACTIVATEAPP 0), as Windows 98
             // games did; here it keeps running in the background. Keys held when the window
             // loses the focus would never see their release: they are let go.
@@ -373,6 +387,7 @@ fn def_window_proc_for(c: &mut Cpu, hwnd: u32, msg: u32, wp: u32, lp: u32) -> u3
             destroy(c, hwnd);
             0
         }
+        WM_SYSCOMMAND if wp & 0xfff0 == SC_CLOSE => send(c, hwnd, WM_CLOSE, 0, 0),
         0x0d => {
             // WM_GETTEXT
             let t = st().wins.get(&hwnd).map(|w| w.title.clone()).unwrap_or_default();
