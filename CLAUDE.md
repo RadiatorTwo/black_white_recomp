@@ -79,7 +79,7 @@ game's DLLs IFC22, LHLogR, LHaudiodllR, LHMultiplayerR, LHDialogLib, wearasr, bi
 ## The code (2026-11-04)
 
 `cargo run --release --example functions -- game_files/BlackWhite [--missing] [--gaps]`:
-34,081 functions, 36,200 entries, all compiled; 21 (all in the EXE) contain instructions the
+34,048 functions, 36,123 entries, all compiled; 21 (all in the EXE) contain instructions the
 lifter lacks, none on a path that runs:
 - MMX is lifted (`lift/mmx.rs` from recomp_kit 2026-12-13, all of MMX plus SSE's integer
   instructions on MMX registers, `tests/mmx.rs` against the host CPU) and `rt_cpuid` reports
@@ -149,6 +149,19 @@ no own settings). Env variables are `BW_*` (`BW_TRACE_API=1`, `BW_TRACE_REG=1`, 
   0x6f9fe8 in .text claimed bytes of 0x6f9f50, a script function only an operand of
   0x7000a7 names: "call to unknown address" on entering the world). 34,081 functions now
   (317 fewer: wrong candidates of that kind).
+- Discovery fix (2026-12-13, later): words of one module pointing into another (binkw32's
+  data holds the number 0x6f997c, ScriptLibraryR's data the real 0x7000a7) come after the
+  module's own words and operands, and only where a straight decode from the last known
+  instruction before them lands on them (`in_step`). 0x6f997c, two bytes into an instruction,
+  hid 0x6f97b0 (crash after "Skip straight to the Creature select"). 34,048 functions.
+  `examples/functions --list` prints every function's start and end, to compare versions.
+
+Test path (2026-12-13): `BW_INPUT="12000:text@Test 14000:Enter 30000:Enter 34000:Enter
+40000:Enter 58000:move@261,280 60000:click@261,280 62000:move@250,414 63000:click@250,414"`
+(name, intro skipped, "Skip straight to the Creature select", OK; the frame is 800x600, the
+window and BW_SHOT pictures 1280x960). Scripted keys also send the WM_CHAR a real key brings:
+the name entry takes Enter only as WM_CHAR 13. Saving the snapshot needs GetDateFormatW.
+After OK the screen stays black (at least 60 s, no crash): open.
 
 How far it runs (2026-11-05): the start-up videos play (Bink), the game loads in ~5 s and
 shows the name login ("Bitte gib deinen Namen ..."), which takes mouse and keyboard. Input:

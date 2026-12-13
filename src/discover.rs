@@ -273,14 +273,24 @@ pub fn find_functions(code: &mut Code, seeds: &[(u32, String)]) -> Vec<(u32, u32
     // decoded yet, and one taken first can claim bytes inside a real function (0x6f9fe8, a
     // word in .text, sat inside 0x6f9f50, which only an operand of 0x7000a7 names, a function
     // ScriptLibraryR's data points at).
-    let data: Vec<u32> = img.sections.iter().filter(|s| !s.exec).flat_map(|s| words(img, s)).collect();
+    let words_at: Vec<(u32, u32)> = img.sections.iter().filter(|s| !s.exec).flat_map(|s| (s.va..).step_by(4).zip(words(img, s))).collect();
+    let data: Vec<u32> = words_at.iter().map(|w| w.1).collect();
+    // code addresses only another module's data names (see `in_step`)
+    let local: HashSet<u32> = words_at.iter().filter(|w| module(w.0) == module(w.1)).map(|w| w.1).collect();
+    let cross: HashSet<u32> = words_at.iter().filter(|w| module(w.0) != module(w.1) && !local.contains(&w.1)).map(|w| w.1).collect();
     let mut tried = HashSet::new();
     loop {
         let operands = seen.0.iter().filter_map(|&a| {
             let i = code.at(a).unwrap();
             (i.op_kinds().any(|k| k == OpKind::Immediate32)).then(|| i.immediate32())
         });
-        let mut wanted: Vec<u32> = data.iter().copied().chain(operands.collect::<Vec<_>>()).filter(|&t| img.is_code(t) && tried.insert(t)).collect();
+        let operands: Vec<u32> = operands.collect();
+        let mut wanted: Vec<u32> =
+            data.iter().copied().filter(|t| !cross.contains(t)).chain(operands.iter().copied()).filter(|&t| img.is_code(t) && tried.insert(t)).collect();
+        // then the words of one module pointing into another, with the code around them known
+        if wanted.is_empty() {
+            wanted = cross.iter().copied().filter(|&t| img.is_code(t) && tried.insert(t)).collect();
+        }
         if wanted.is_empty() {
             let covered = |a: u32| (a..a + 4).any(|b| seen.0.contains(&b) || seen.1.contains(&b));
             wanted = img
@@ -302,12 +312,13 @@ pub fn find_functions(code: &mut Code, seeds: &[(u32, String)]) -> Vec<(u32, u32
             // right after it, before the next candidate: a word of data that happens to point
             // into a function must not come first (0x6806d0, an atexit callback pushed by
             // the code just found, and data pointing at its third instruction)
-            let mut next = vec![t];
-            while let Some(t) = next.pop() {
+            let mut next = vec![(t, cross.contains(&t))];
+            while let Some((t, other)) = next.pop() {
                 if !seen.0.contains(&t)
                     && !seen.1.contains(&t)
                     && !matches!(img.byte(t), 0x00 | 0x90 | 0xCC)
                     && plausible(code, t, &seen)
+                    && (!other || in_step(code, t, &seen))
                     && entries.insert(t)
                 {
                     tried.insert(t);
@@ -315,7 +326,7 @@ pub fn find_functions(code: &mut Code, seeds: &[(u32, String)]) -> Vec<(u32, u32
                     for a in new {
                         let i = code.at(a).unwrap();
                         if i.op_kinds().any(|k| k == OpKind::Immediate32) && img.is_code(i.immediate32()) && tried.insert(i.immediate32()) {
-                            next.push(i.immediate32());
+                            next.push((i.immediate32(), false));
                         }
                     }
                 }
@@ -354,4 +365,36 @@ fn plausible(code: &mut Code, t: u32, seen: &(HashSet<u32>, HashSet<u32>)) -> bo
             || !matches!(i.segment_prefix(), Register::None | Register::FS);
         !odd && !(a..a + i.len() as u32).any(|b| seen.0.contains(&b) && b != a || seen.1.contains(&b))
     }) && !f.ins.is_empty()
+}
+
+/// The module an address belongs to: the EXE below 0x10000000, else the megabyte each DLL is
+/// loaded at (`game::DLLS`).
+fn module(a: u32) -> u32 {
+    if a < 0x1000_0000 { 0 } else { a >> 20 }
+}
+
+/// Whether `t` is where an instruction starts when the bytes are decoded one instruction after
+/// the other from the end of the last known instruction before it (at most 1 KB back; with
+/// none there, yes). For words of one module pointing into another: a number that happens to
+/// be a code address mostly points into the middle of an instruction (binkw32's data holds
+/// 0x6f997c, two bytes into an instruction of 0x6f97b0, and that candidate, taken first, hid
+/// the function, which only an operand of 0x7000a7 names). Not for the rest: code after a
+/// function's last decoded instruction is often not decoded (0x4011d0 would be lost).
+fn in_step(code: &mut Code, t: u32, seen: &(HashSet<u32>, HashSet<u32>)) -> bool {
+    let img = code.img;
+    let Some(s) = img.sections.iter().find(|s| s.exec && t >= s.va && t < s.va + s.vsize) else { return false };
+    let Some(p) = (t.saturating_sub(1024).max(s.va)..t).rev().find(|a| seen.0.contains(a)) else { return true };
+    let mut q = p + code.at(p).map_or(1, |i| i.len() as u32);
+    while q < t {
+        // jump tables and the like (bytes known to be inside something) are stepped over
+        q += if seen.1.contains(&q) && !seen.0.contains(&q) {
+            1
+        } else {
+            match code.at(q) {
+                Some(i) => i.len() as u32,
+                None => return true,
+            }
+        };
+    }
+    q == t
 }

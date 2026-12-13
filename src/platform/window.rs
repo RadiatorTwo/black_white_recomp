@@ -227,6 +227,17 @@ fn parse_script(text: &str) -> VecDeque<(u64, Input)> {
             };
             let ext = extended(code);
             ev.push((t, Input::Key { vk, scan, ext, down: true, repeat: false }));
+            // the character a real key press also brings (winit's text, TranslateMessage):
+            // the name entry takes Enter only as WM_CHAR 13
+            let ch = match vk {
+                0x0d | 0x1b | 0x08 | 0x09 | 0x20 => Some(vk),
+                b'A'..=b'Z' => Some(vk + 32),
+                b'0'..=b'9' => Some(vk),
+                _ => None,
+            };
+            if let Some(ch) = ch {
+                ev.push((t, Input::Char(ch)));
+            }
             ev.push((t + hold, Input::Key { vk, scan, ext, down: false, repeat: false }));
         }
     }

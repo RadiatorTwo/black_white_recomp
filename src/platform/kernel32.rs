@@ -1740,26 +1740,58 @@ fn system_time_at(p: u32) -> [u16; 6] {
 /// GetDateFormatA(locale, flags, SYSTEMTIME*, format, buf, n): "dd.MM.yyyy" (German), or
 /// the format given with d, M and y.
 fn get_date_format(c: &mut Cpu) -> u32 {
-    let (st, fmt, buf, n) = (arg(c, 2), arg(c, 3), arg(c, 4), arg(c, 5));
-    let [y, mo, d, ..] = system_time_at(st);
-    let fmt = if fmt == 0 { "dd.MM.yyyy".to_string() } else { cstr(fmt) };
-    let s = fmt.replace("yyyy", &format!("{y:04}")).replace("yy", &format!("{:02}", y % 100)).replace("MM", &format!("{mo:02}")).replace("dd", &format!("{d:02}"));
-    if n == 0 {
-        return s.len() as u32 + 1;
-    }
-    put_cstr(buf, &s, n) + 1
+    date_or_time(c, false, false)
 }
 
 /// GetTimeFormatA(locale, flags, SYSTEMTIME*, format, buf, n): "HH:mm:ss" or the format given.
 fn get_time_format(c: &mut Cpu) -> u32 {
+    date_or_time(c, true, false)
+}
+
+/// GetDateFormatW: as GetDateFormatA, the format and `buf` in UTF-16, `n` in characters
+/// (the game names its save game pictures with it).
+fn get_date_format_w(c: &mut Cpu) -> u32 {
+    date_or_time(c, false, true)
+}
+
+/// GetTimeFormatW: as GetTimeFormatA in UTF-16.
+fn get_time_format_w(c: &mut Cpu) -> u32 {
+    date_or_time(c, true, true)
+}
+
+fn date_or_time(c: &mut Cpu, time: bool, wide: bool) -> u32 {
     let (st, fmt, buf, n) = (arg(c, 2), arg(c, 3), arg(c, 4), arg(c, 5));
-    let [.., h, mi, s] = system_time_at(st);
-    let fmt = if fmt == 0 { "HH:mm:ss".to_string() } else { cstr(fmt) };
-    let out = fmt.replace("HH", &format!("{h:02}")).replace("hh", &format!("{:02}", if h % 12 == 0 { 12 } else { h % 12 })).replace("mm", &format!("{mi:02}")).replace("ss", &format!("{s:02}"));
-    if n == 0 {
-        return out.len() as u32 + 1;
+    let [y, mo, d, h, mi, s] = system_time_at(st);
+    let fmt = match (fmt, wide) {
+        (0, _) => (if time { "HH:mm:ss" } else { "dd.MM.yyyy" }).to_string(),
+        (p, true) => {
+            let m = mem();
+            char::decode_utf16((0..).map(|k| m.rd16(p + 2 * k)).take_while(|&w| w != 0)).map(|r| r.unwrap_or('?')).collect()
+        }
+        (p, false) => cstr(p),
+    };
+    let out = if time {
+        fmt.replace("HH", &format!("{h:02}"))
+            .replace("hh", &format!("{:02}", if h % 12 == 0 { 12 } else { h % 12 }))
+            .replace("mm", &format!("{mi:02}"))
+            .replace("ss", &format!("{s:02}"))
+    } else {
+        fmt.replace("yyyy", &format!("{y:04}")).replace("yy", &format!("{:02}", y % 100)).replace("MM", &format!("{mo:02}")).replace("dd", &format!("{d:02}"))
+    };
+    if !wide {
+        return if n == 0 { out.len() as u32 + 1 } else { put_cstr(buf, &out, n) + 1 };
     }
-    put_cstr(buf, &out, n) + 1
+    let w: Vec<u16> = out.encode_utf16().collect();
+    if n == 0 {
+        return w.len() as u32 + 1;
+    }
+    let k = w.len().min(n as usize - 1);
+    let m = mem();
+    for (i, &v) in w[..k].iter().enumerate() {
+        m.wr16(buf + 2 * i as u32, v);
+    }
+    m.wr16(buf + 2 * k as u32, 0);
+    k as u32 + 1
 }
 
 /// OpenProcess: other processes are not there.
@@ -1776,6 +1808,8 @@ pub const MORE_IMPORTS_2: &[Import] = &[
     ("FormatMessageA", 7, format_message),
     ("GetDateFormatA", 6, get_date_format),
     ("GetTimeFormatA", 6, get_time_format),
+    ("GetDateFormatW", 6, get_date_format_w),
+    ("GetTimeFormatW", 6, get_time_format_w),
     ("OpenProcess", 3, open_process),
 ];
 

@@ -17,6 +17,12 @@ fn main() {
     let prog = Program::build(&mut code, &ranges);
     let smc = Smc::find(&prog, &mut code);
     println!("{} functions, {} entries in all, {} code fields, {} ms", ranges.len(), prog.fns.len(), smc.imm.len() + smc.disp.len(), t.elapsed().as_millis());
+    // `--list`: every function's start and end (to compare two versions of discovery)
+    if std::env::args().any(|a| a == "--list") {
+        for (lo, hi, _) in &ranges {
+            println!("fn {lo:x} {hi:x}");
+        }
+    }
     for s in game.all.sections.iter().filter(|s| s.exec) {
         let end = s.va + s.vsize;
         let mut covered = std::collections::HashSet::new();
