@@ -91,6 +91,19 @@ fn trace() -> bool {
     *T.get_or_init(|| std::env::var_os("BW_DD_LOG").is_some())
 }
 
+/// BW_DD_WATCH=<surface, hex>: what is done to that surface, with the caller.
+pub fn watch(c: &Cpu, surface: u32, what: &str) {
+    static W: OnceLock<Option<u32>> = OnceLock::new();
+    if *W.get_or_init(|| std::env::var("BW_DD_WATCH").ok().and_then(|v| u32::from_str_radix(&v, 16).ok())) == Some(surface) {
+        let d = dd();
+        let s = d.surfaces.get(&surface).map(|s| {
+            let px = mem().slice(s.pixels, (s.pitch * s.h) as usize).iter().filter(|&&b| b != 0).count();
+            format!("{}x{} bpp {} fmt {:x?} caps {:#x}, {px} bytes not 0", s.w, s.h, s.bpp, s.fmt, s.caps)
+        });
+        log!("watch {surface:#x}: {what} from {:#x} ({})", mem().rd32(c.r[super::ESP]), s.unwrap_or_default());
+    }
+}
+
 const RMASK: u32 = 0x7c00;
 const GMASK: u32 = 0x03e0;
 const BMASK: u32 = 0x001f;
@@ -279,8 +292,18 @@ fn desc_size(p: u32) -> u32 {
 /// 16-bit 555 RGB: the format of surfaces that do not ask for one.
 const RGB555: [u32; 5] = [0x40, RMASK, GMASK, BMASK, 0];
 
+/// DDPIXELFORMAT flag: a FOURCC format; ours are the DXT ones, `fmt` [DDPF_FOURCC, fourcc, 0..]
+const DDPF_FOURCC: u32 = 4;
+const DDSD_LINEARSIZE: u32 = 0x80000;
+
+/// The FOURCC of a DXT surface.
+fn dxt(s: &Surface) -> Option<u32> {
+    (s.fmt[0] & DDPF_FOURCC != 0).then_some(s.fmt[1])
+}
+
 fn new_surface(d: &mut DirectDraw, w: u32, h: u32, bpp: u32, fmt: [u32; 5], caps: u32, v7: bool) -> u32 {
-    let pitch = (w * bpp / 8 + 7) & !7;
+    // a DXT surface: rows of 4x4 blocks (`pitch` bytes each), stored as the game writes them
+    let pitch = if fmt[0] & DDPF_FOURCC != 0 { w.div_ceil(4) * super::dxt::block_bytes(fmt[1]) } else { (w * bpp / 8 + 7) & !7 };
     let pixels = alloc(pitch * h);
     let obj = com_new(if v7 { SURFACE7 } else { SURFACE }, 0);
     d.surfaces.insert(obj, Surface { w, h, pitch, bpp, fmt, pixels, caps, stamp: next_stamp(), back: 0, ckey: None, palette: 0, clipper: 0, refs: 1 });
@@ -354,9 +377,14 @@ fn dd_create_surface(c: &mut Cpu) -> u32 {
         let (bpp, fmt) = if flags & DDSD_PIXELFORMAT != 0 {
             let pf = desc + 0x48;
             let fmt = [m.rd32(pf + 4), m.rd32(pf + 0x10), m.rd32(pf + 0x14), m.rd32(pf + 0x18), m.rd32(pf + 0x1c)];
-            match m.rd32(pf + 0xc) {
-                b @ (8 | 16 | 32) => (b, fmt),
-                _ => (16, RGB555),
+            let fourcc = m.rd32(pf + 8);
+            if fmt[0] & DDPF_FOURCC != 0 && super::dxt::is_dxt(fourcc) {
+                (16, [DDPF_FOURCC, fourcc, 0, 0, 0])
+            } else {
+                match m.rd32(pf + 0xc) {
+                    b @ (8 | 16 | 32) => (b, fmt),
+                    _ => (16, RGB555),
+                }
             }
         } else {
             (16, RGB555)
@@ -395,6 +423,11 @@ fn pixel_format(p: u32, bpp: u32, fmt: [u32; 5]) {
     let m = mem();
     m.slice(p, 32).fill(0);
     m.wr32(p, 32);
+    if fmt[0] & DDPF_FOURCC != 0 {
+        m.wr32(p + 4, DDPF_FOURCC);
+        m.wr32(p + 8, fmt[1]);
+        return;
+    }
     m.wr32(p + 0xc, bpp);
     if bpp == 8 {
         m.wr32(p + 4, 0x60); // DDPF_RGB | DDPF_PALETTEINDEXED8
@@ -602,7 +635,7 @@ fn s_query_interface(c: &mut Cpu) -> u32 {
             OK
         }
         _ => {
-            log!("warn: IDirectDrawSurface::QueryInterface({id:#010x}) not supported");
+            log!("warn: IDirectDrawSurface::QueryInterface({id:#010x}) not supported (from {:#x})", mem().rd32(c.r[crate::platform::ESP]));
             mem().wr32(out, 0);
             E_NOINTERFACE
         }
@@ -693,6 +726,15 @@ fn put(row: u32, x: u32, bpp: u32, v: u32) {
     }
 }
 
+/// An ARGB8888 colour in a format of red, green, blue and alpha masks (`fmt[1..5]`).
+fn pack(argb: u32, fmt: &[u32; 5]) -> u32 {
+    [16u32, 8, 0, 24].into_iter().zip(fmt[1..5].iter().copied()).filter(|&(_, mask)| mask != 0).fold(0, |v, (at, mask)| {
+        let bits = mask.count_ones().min(8);
+        let c = argb >> at & 0xff;
+        v | (c >> (8 - bits)) << mask.trailing_zeros() & mask
+    })
+}
+
 /// Copy src rectangle `sr` to dst rectangle `dr` (stretched if the sizes differ), skipping
 /// source pixels inside the colour key range. A source rectangle given right to left (or
 /// bottom to top) is copied mirrored (`mirror`).
@@ -703,6 +745,31 @@ fn copy(dst: &Surface, src: &Surface, dr: [i32; 4], sr: [i32; 4], key: Option<(u
         return;
     }
     let (flip_x, flip_y) = (sr[2] < sr[0], sr[3] < sr[1]);
+    // from a DXT surface: decompressed, then put in the destination's format (by its masks)
+    if let Some(fourcc) = dxt(src) {
+        if dxt(dst).is_some() || dst.bpp == 8 {
+            log!("warn: DirectDraw: a blit from DXT to {:x?} is not supported", dst.fmt);
+            return;
+        }
+        let data = m.slice(src.pixels, (src.pitch * src.h.div_ceil(4)) as usize).to_vec();
+        let argb = super::dxt::decode(fourcc, &data, src.pitch as usize, src.w, src.h);
+        for y in 0..dh {
+            let sy = if flip_y { sr[1] - 1 - y * sh / dh } else { sr[1] + y * sh / dh };
+            if sy < 0 || sy >= src.h as i32 || dr[1] + y < 0 || dr[1] + y >= dst.h as i32 {
+                continue;
+            }
+            for x in 0..dw {
+                let sx = if flip_x { sr[0] - 1 - x * sw / dw } else { sr[0] + x * sw / dw };
+                let dx = dr[0] + x;
+                if sx < 0 || sx >= src.w as i32 || dx < 0 || dx >= dst.w as i32 {
+                    continue;
+                }
+                let v = pack(argb[(sy as u32 * src.w + sx as u32) as usize], &dst.fmt);
+                put(dst.pixels + (dr[1] + y) as u32 * dst.pitch, dx as u32, dst.bpp, v);
+            }
+        }
+        return;
+    }
     let bytes = (src.bpp / 8) as i32;
     // a plain copy row by row (source and destination may be the same surface)
     if dw == sw && dh == sh && key.is_none() && src.bpp == dst.bpp && !flip_x && !flip_y {
@@ -750,6 +817,8 @@ fn mirror(d0: [i32; 4], d: [i32; 4], s0: [i32; 4], mut s: [i32; 4], ddfx: u32) -
 
 fn s_blt(c: &mut Cpu) -> u32 {
     let (this, dr, src, sr, flags, fx) = (arg(c, 0), rect(arg(c, 1)), arg(c, 2), rect(arg(c, 3)), arg(c, 4), arg(c, 5));
+    watch(c, this, &format!("Blt <- {src:#x} flags {flags:#x}"));
+    watch(c, src, &format!("Blt -> {this:#x} flags {flags:#x}"));
     if trace() {
         log!("Blt {this:#x} {dr:?} <- {src:#x} {sr:?} flags {flags:#x}{}", if flags & DDBLT_DDFX != 0 && fx != 0 { format!(" fx {:#x}", mem().rd32(fx + 4)) } else { String::new() });
     }
@@ -815,6 +884,8 @@ fn s_blt(c: &mut Cpu) -> u32 {
 
 fn s_blt_fast(c: &mut Cpu) -> u32 {
     let (this, x, y, src, sr, flags) = (arg(c, 0), arg(c, 1) as i32, arg(c, 2) as i32, arg(c, 3), rect(arg(c, 4)), arg(c, 5));
+    watch(c, this, &format!("BltFast <- {src:#x}"));
+    watch(c, src, &format!("BltFast -> {this:#x}"));
     sync(src);
     let d = dd();
     let (Some(dst), Some(s)) = (d.surfaces.get(&this), d.surfaces.get(&src)) else { return DDERR_INVALIDPARAMS };
@@ -1008,10 +1079,12 @@ fn surface_desc(s: &Surface, p: u32, pixels: u32) {
         m.wr32(p + 0x40, lo);
         m.wr32(p + 0x44, hi);
     }
+    // a DXT surface tells the size of all its blocks instead of a pitch
+    let (flags, pitch) = if dxt(s).is_some() { (flags & !DDSD_PITCH | DDSD_LINEARSIZE, s.pitch * s.h.div_ceil(4)) } else { (flags, s.pitch) };
     m.wr32(p + 4, flags);
     m.wr32(p + 8, s.h);
     m.wr32(p + 0xc, s.w);
-    m.wr32(p + 0x10, s.pitch);
+    m.wr32(p + 0x10, pitch);
     m.wr32(p + 0x24, pixels);
     pixel_format(p + 0x48, s.bpp, s.fmt);
     m.wr32(p + 0x68, s.caps);
@@ -1032,6 +1105,7 @@ fn s_get_pixel_format(c: &mut Cpu) -> u32 {
 
 fn s_lock(c: &mut Cpu) -> u32 {
     let (this, r, desc) = (arg(c, 0), rect(arg(c, 1)), arg(c, 2));
+    watch(c, this, &format!("Lock flags {:#x}", arg(c, 3)));
     sync(this);
     let d = dd();
     let Some(s) = d.surfaces.get(&this) else { return DDERR_INVALIDPARAMS };
@@ -1041,6 +1115,7 @@ fn s_lock(c: &mut Cpu) -> u32 {
 }
 
 fn s_unlock(c: &mut Cpu) -> u32 {
+    watch(c, arg(c, 0), "Unlock");
     let mut d = dd();
     touched(&mut d, arg(c, 0));
     if arg(c, 0) == d.primary {
@@ -1100,6 +1175,7 @@ fn s_get_clipper(c: &mut Cpu) -> u32 {
 }
 
 fn s_get_dc(c: &mut Cpu) -> u32 {
+    watch(c, arg(c, 0), "GetDC");
     sync(arg(c, 0));
     mem().wr32(arg(c, 1), super::gdi32::surface_dc(arg(c, 0)));
     OK

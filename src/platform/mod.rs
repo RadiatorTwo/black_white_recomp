@@ -15,6 +15,7 @@ pub mod dialog;
 pub mod dinput;
 pub mod display;
 pub mod dsound;
+pub mod dxt;
 pub mod fps;
 pub mod gdi32;
 pub mod gl;

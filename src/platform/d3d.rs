@@ -40,8 +40,12 @@ pub const IID_D3D7: u32 = 0xf504_9e77;
 const HAL_GUID: [u32; 4] = [0x84e6_3de0, 0x11cf_46aa, 0xc000_6f81, 0x6e15_20c0];
 
 fn trace() -> bool {
-    static T: OnceLock<bool> = OnceLock::new();
-    *T.get_or_init(|| std::env::var_os("BW_D3D_LOG").is_some())
+    static T: OnceLock<(bool, Option<u32>)> = OnceLock::new();
+    // BW_D3D_LOG_AT=<ms>: only the draws of 300 ms from then on (a few frames)
+    let (on, at) = *T.get_or_init(|| {
+        (std::env::var_os("BW_D3D_LOG").is_some(), std::env::var("BW_D3D_LOG_AT").ok().and_then(|v| v.parse().ok()))
+    });
+    on && at.is_none_or(|at| (at..at + 300).contains(&super::kernel32::ms_since_start()))
 }
 
 pub fn new_d3d7() -> u32 {
@@ -57,8 +61,8 @@ fn add_ref(_: &mut Cpu) -> u32 {
 fn release(_: &mut Cpu) -> u32 {
     0
 }
-fn unsupported(_: &mut Cpu) -> u32 {
-    log!("warn: unsupported Direct3D method");
+fn unsupported(c: &mut Cpu) -> u32 {
+    log!("warn: unsupported Direct3D method (from {:#x})", mem().rd32(c.r[super::ESP]));
     DDERR_INVALIDPARAMS
 }
 
@@ -231,6 +235,7 @@ fn dev_get_render_target(c: &mut Cpu) -> u32 {
 }
 
 fn dev_set_render_target(c: &mut Cpu) -> u32 {
+    ddraw::watch(c, arg(c, 1), "SetRenderTarget");
     flush_all();
     mem().wr32(arg(c, 0) + 4, arg(c, 1));
     STATE.with_borrow_mut(|st| st.target = arg(c, 1));
@@ -254,6 +259,9 @@ fn dev_clear(c: &mut Cpu) -> u32 {
 
 fn dev_set_viewport(c: &mut Cpu) -> u32 {
     let p = arg(c, 1);
+    if recorded(Change::Viewport([0, 4, 8, 12].map(|o| mem().rd32(p + o)))) {
+        return OK;
+    }
     STATE.with_borrow_mut(|st| st.viewport = [0, 4, 8, 12].map(|o| mem().rd32(p + o)));
     OK
 }
@@ -269,8 +277,130 @@ fn dev_get_viewport(c: &mut Cpu) -> u32 {
     OK
 }
 
+/// One state a state block sets.
+#[derive(Clone, Copy)]
+enum Change {
+    Rs(usize, u32),
+    Tss(usize, usize, u32),
+    Tex(usize, u32),
+    Viewport([u32; 4]),
+}
+
+/// State blocks: the one being recorded (BeginStateBlock), and the finished ones by handle.
+#[derive(Default)]
+struct Blocks {
+    recording: Option<Vec<Change>>,
+    done: std::collections::HashMap<u32, Vec<Change>>,
+    next: u32,
+}
+
+thread_local! {
+    static BLOCKS: RefCell<Blocks> = RefCell::new(Blocks::default());
+}
+
+/// While a state block is recorded, a state set goes into it and not to the device (as
+/// Direct3D does): true then.
+fn recorded(ch: Change) -> bool {
+    BLOCKS.with_borrow_mut(|b| b.recording.as_mut().map(|r| r.push(ch)).is_some())
+}
+
+fn apply(ch: Change) {
+    STATE.with_borrow_mut(|st| match ch {
+        Change::Rs(k, v) => {
+            if let Some(s) = st.rs.get_mut(k) {
+                *s = v;
+            }
+        }
+        Change::Tss(stage, k, v) => {
+            if let Some(s) = st.tss.get_mut(stage).and_then(|t| t.get_mut(k)) {
+                *s = v;
+            }
+        }
+        Change::Tex(stage, t) => {
+            if let Some(s) = st.tex.get_mut(stage) {
+                *s = t;
+            }
+        }
+        Change::Viewport(v) => st.viewport = v,
+    });
+}
+
+/// The device's value now of the state `ch` sets.
+fn current(ch: Change) -> Change {
+    STATE.with_borrow(|st| match ch {
+        Change::Rs(k, _) => Change::Rs(k, st.rs.get(k).copied().unwrap_or(0)),
+        Change::Tss(stage, k, _) => Change::Tss(stage, k, st.tss.get(stage).and_then(|t| t.get(k)).copied().unwrap_or(0)),
+        Change::Tex(stage, _) => Change::Tex(stage, st.tex.get(stage).copied().unwrap_or(0)),
+        Change::Viewport(_) => Change::Viewport(st.viewport),
+    })
+}
+
+fn dev_begin_state_block(_: &mut Cpu) -> u32 {
+    BLOCKS.with_borrow_mut(|b| b.recording = Some(Vec::new()));
+    OK
+}
+
+/// EndStateBlock(handle*)
+fn dev_end_state_block(c: &mut Cpu) -> u32 {
+    let Some(r) = BLOCKS.with_borrow_mut(|b| b.recording.take()) else { return DDERR_INVALIDPARAMS };
+    let h = BLOCKS.with_borrow_mut(|b| {
+        b.next += 1;
+        b.done.insert(b.next, r);
+        b.next
+    });
+    mem().wr32(arg(c, 1), h);
+    OK
+}
+
+/// ApplyStateBlock(handle)
+fn dev_apply_state_block(c: &mut Cpu) -> u32 {
+    let Some(block) = BLOCKS.with_borrow(|b| b.done.get(&arg(c, 1)).cloned()) else { return DDERR_INVALIDPARAMS };
+    for ch in block {
+        apply(ch);
+    }
+    OK
+}
+
+/// CaptureStateBlock(handle): the block's states take the device's values.
+fn dev_capture_state_block(c: &mut Cpu) -> u32 {
+    BLOCKS.with_borrow_mut(|b| match b.done.get_mut(&arg(c, 1)) {
+        Some(block) => {
+            for ch in block.iter_mut() {
+                *ch = current(*ch);
+            }
+            OK
+        }
+        None => DDERR_INVALIDPARAMS,
+    })
+}
+
+fn dev_delete_state_block(c: &mut Cpu) -> u32 {
+    BLOCKS.with_borrow_mut(|b| b.done.remove(&arg(c, 1)));
+    OK
+}
+
+/// CreateStateBlock(type, handle*): every state the device has (for D3DSBT_ALL, and the
+/// pixel and vertex kinds too), with its value now.
+fn dev_create_state_block(c: &mut Cpu) -> u32 {
+    let mut block: Vec<Change> = (0..256).map(|k| Change::Rs(k, 0)).collect();
+    block.extend((0..8).flat_map(|s| (0..32).map(move |k| Change::Tss(s, k, 0))));
+    block.extend((0..8).map(|s| Change::Tex(s, 0)));
+    block.push(Change::Viewport([0; 4]));
+    let block = block.into_iter().map(current).collect();
+    let h = BLOCKS.with_borrow_mut(|b| {
+        b.next += 1;
+        b.done.insert(b.next, block);
+        b.next
+    });
+    mem().wr32(arg(c, 2), h);
+    OK
+}
+
 fn dev_set_render_state(c: &mut Cpu) -> u32 {
     let (k, v) = (arg(c, 1), arg(c, 2));
+    if recorded(Change::Rs(k as usize, v)) {
+        return OK;
+    }
     let old = STATE.with_borrow_mut(|st| st.rs.get_mut(k as usize).map(|s| std::mem::replace(s, v)));
     if trace() && old.is_some_and(|o| o != v) {
         log!("render state {k} = {v:#x}");
@@ -319,6 +449,9 @@ fn dev_get_render_state(c: &mut Cpu) -> u32 {
 
 fn dev_set_texture_stage_state(c: &mut Cpu) -> u32 {
     let (stage, k, v) = (arg(c, 1) as usize, arg(c, 2) as usize, arg(c, 3));
+    if recorded(Change::Tss(stage, k, v)) {
+        return OK;
+    }
     STATE.with_borrow_mut(|st| {
         if let Some(s) = st.tss.get_mut(stage).and_then(|t| t.get_mut(k)) {
             *s = v;
@@ -336,6 +469,9 @@ fn dev_get_texture_stage_state(c: &mut Cpu) -> u32 {
 
 fn dev_set_texture(c: &mut Cpu) -> u32 {
     let (stage, t) = (arg(c, 1) as usize, arg(c, 2));
+    if recorded(Change::Tex(stage, t)) {
+        return OK;
+    }
     STATE.with_borrow_mut(|st| {
         if let Some(s) = st.tex.get_mut(stage) {
             *s = t;
@@ -390,8 +526,8 @@ static DEVICE7: &[Import] = &[
     ("IDirect3DDevice7::GetLight", 3, unsupported),
     ("IDirect3DDevice7::SetRenderState", 3, dev_set_render_state),
     ("IDirect3DDevice7::GetRenderState", 3, dev_get_render_state),
-    ("IDirect3DDevice7::BeginStateBlock", 1, unsupported),
-    ("IDirect3DDevice7::EndStateBlock", 2, unsupported),
+    ("IDirect3DDevice7::BeginStateBlock", 1, dev_begin_state_block),
+    ("IDirect3DDevice7::EndStateBlock", 2, dev_end_state_block),
     ("IDirect3DDevice7::PreLoad", 2, ok),
     ("IDirect3DDevice7::DrawPrimitive", 6, dev_draw_primitive),
     ("IDirect3DDevice7::DrawIndexedPrimitive", 8, dev_draw_indexed_primitive),
@@ -407,10 +543,10 @@ static DEVICE7: &[Import] = &[
     ("IDirect3DDevice7::GetTextureStageState", 4, dev_get_texture_stage_state),
     ("IDirect3DDevice7::SetTextureStageState", 4, dev_set_texture_stage_state),
     ("IDirect3DDevice7::ValidateDevice", 2, dev_validate_device),
-    ("IDirect3DDevice7::ApplyStateBlock", 2, unsupported),
-    ("IDirect3DDevice7::CaptureStateBlock", 2, unsupported),
-    ("IDirect3DDevice7::DeleteStateBlock", 2, unsupported),
-    ("IDirect3DDevice7::CreateStateBlock", 3, unsupported),
+    ("IDirect3DDevice7::ApplyStateBlock", 2, dev_apply_state_block),
+    ("IDirect3DDevice7::CaptureStateBlock", 2, dev_capture_state_block),
+    ("IDirect3DDevice7::DeleteStateBlock", 2, dev_delete_state_block),
+    ("IDirect3DDevice7::CreateStateBlock", 3, dev_create_state_block),
     ("IDirect3DDevice7::Load", 6, unsupported),
     ("IDirect3DDevice7::LightEnable", 3, ok),
     ("IDirect3DDevice7::GetLightEnable", 3, unsupported),
@@ -2087,7 +2223,16 @@ fn draw(kind: u32, fvf: u32, verts: u32, n: u32, seq: &[u32]) {
     let only = *ONLY.get_or_init(|| std::env::var("BW_D3D_LOG").ok().and_then(|v| u32::from_str_radix(&v, 16).ok()));
     let st = STATE.with_borrow(|st| (st.tex[0], st.tss[0][TSS_COLOROP], st.tss[0][TSS_ALPHAOP], st.rs[RS_ALPHABLENDENABLE], st.rs[RS_SRCBLEND], st.rs[RS_DESTBLEND]));
     if trace() && only.is_none_or(|t| t == st.0) {
-        log!("draw {kind} fvf {fvf:#x} {} vertices, texture/ops/blend {st:x?}", vs.len());
+        let black = vs.iter().filter(|v| v.diffuse & 0xff_ffff == 0).count();
+        let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
+        for v in &vs {
+            for k in 0..2 {
+                lo[k] = lo[k].min(v.pos[k]);
+                hi[k] = hi[k].max(v.pos[k]);
+            }
+        }
+        let full = STATE.with_borrow(|st| (st.tss[0][..8].to_vec(), st.tss[1][..8].to_vec(), st.rs[RS_ALPHATESTENABLE], st.rs[RS_ZWRITEENABLE], st.rs[RS_TEXTUREFACTOR]));
+        log!("draw {kind} fvf {fvf:#x} {} vertices ({black} black) box {lo:?}-{hi:?}, texture/ops/blend {st:x?} tss/at/zw/tf {full:x?}", vs.len());
         for v in vs.iter().take(if only.is_some() { usize::MAX } else { 3 }) {
             log!("  {:?} {:?} {:08x} {:08x}", v.pos, v.uv, v.diffuse, v.specular);
         }

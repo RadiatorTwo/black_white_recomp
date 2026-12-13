@@ -161,7 +161,18 @@ Test path (2026-12-13): `BW_INPUT="12000:text@Test 14000:Enter 30000:Enter 34000
 (name, intro skipped, "Skip straight to the Creature select", OK; the frame is 800x600, the
 window and BW_SHOT pictures 1280x960). Scripted keys also send the WM_CHAR a real key brings:
 the name entry takes Enter only as WM_CHAR 13. Saving the snapshot needs GetDateFormatW.
-After OK the screen stays black (at least 60 s, no crash): open.
+"Start the game normally" (OK only) plays the intro scene of the world.
+
+Textures (2026-12-13): the game makes its compressed textures as FOURCC surfaces (DXT1, DXT3;
+0x87f6d0), copies the blocks into them (as many bytes as Lock's linear size says) and blits
+them into ARGB4444 or 565 textures: `ddraw.rs` keeps DXT surfaces as blocks (Lock reports
+DDSD_LINEARSIZE) and decompresses on such a blit (`dxt.rs`, `pack`). Without that all models
+(stones, trees) were black. State blocks (Begin/End/Apply/Capture/Create/DeleteStateBlock) are
+recorded in `d3d.rs` (the game makes some per render mode). QueryInterface for
+IDirect3DTexture2 is refused: the game only releases it (0x85e04f). Tools: `BW_DD_WATCH=<surface>`
+logs what is done to a surface with the caller; `BW_D3D_LOG=all BW_D3D_LOG_AT=<ms>` logs the
+draws of 300 ms (with screen box and stage states); `BW_D3D_DUMP=<folder>` writes every
+texture upload as PNG (alpha 0 magenta).
 
 How far it runs (2026-11-05): the start-up videos play (Bink), the game loads in ~5 s and
 shows the name login ("Bitte gib deinen Namen ..."), which takes mouse and keyboard. Input:
