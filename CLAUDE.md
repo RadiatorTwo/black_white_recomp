@@ -79,7 +79,7 @@ game's DLLs IFC22, LHLogR, LHaudiodllR, LHMultiplayerR, LHDialogLib, wearasr, bi
 ## The code (2026-11-04)
 
 `cargo run --release --example functions -- game_files/BlackWhite [--missing] [--gaps]`:
-34,398 functions, 36,768 entries, all compiled; 27 (all in the EXE) contain instructions the
+34,081 functions, 36,200 entries, all compiled; 21 (all in the EXE) contain instructions the
 lifter lacks, none on a path that runs:
 - MMX is lifted (`lift/mmx.rs` from recomp_kit 2026-12-13, all of MMX plus SSE's integer
   instructions on MMX registers, `tests/mmx.rs` against the host CPU) and `rt_cpuid` reports
@@ -144,13 +144,20 @@ no own settings). Env variables are `BW_*` (`BW_TRACE_API=1`, `BW_TRACE_REG=1`, 
 - Discovery fix: the code addresses in the operands of what a candidate decoded are taken
   before the next candidate (a word of data pointing into a function came first otherwise:
   the atexit callback 0x6806d0).
+- Discovery fix (2026-12-13): words in data sections and operands of decoded code are taken
+  until they give nothing new, loose words in the code sections only then (the word
+  0x6f9fe8 in .text claimed bytes of 0x6f9f50, a script function only an operand of
+  0x7000a7 names: "call to unknown address" on entering the world). 34,081 functions now
+  (317 fewer: wrong candidates of that kind).
 
 How far it runs (2026-11-05): the start-up videos play (Bink), the game loads in ~5 s and
 shows the name login ("Bitte gib deinen Namen ..."), which takes mouse and keyboard. Input:
 window messages, GetAsyncKeyState and GetCursorPos (client area = screen); DirectInput's
 device is created but never read. The main window (`user32` `main`, input target) is the
 first top-level window without WS_DISABLED: QMixer creates a hidden, disabled one first. The
-start-up videos are skipped unless `BW_INTRO=1` (`kernel32::skipped_video`): CreateFileA and
+start-up videos (logo, pre-intro) are skipped unless `BW_INTRO=1` (`kernel32::skipped_video`;
+not `intro.bik`: entering the world plays it, and with it missing the game calls Bink with a
+NULL handle and crashes in binkw32 0x10705c90): CreateFileA and
 GetFileAttributesA both report them missing (with only CreateFileA failing, the game's
 `_access` test passes, BinkOpen fails and 0x642850 waits 25 s).
 

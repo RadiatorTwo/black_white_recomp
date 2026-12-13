@@ -792,7 +792,7 @@ fn skipped_video(name: &str) -> bool {
         return false;
     }
     let file = name.rsplit(['\\', '/']).next().unwrap_or(name).to_ascii_lowercase();
-    matches!(file.as_str(), "logo.bik" | "pre_intro.bik" | "intro.bik")
+    matches!(file.as_str(), "logo.bik" | "pre_intro.bik")
 }
 
 /// `BW_TRACE_FILES=1` (or `BW_TRACE_API`): every file the game opens.

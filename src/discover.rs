@@ -267,23 +267,32 @@ pub fn find_functions(code: &mut Code, seeds: &[(u32, String)]) -> Vec<(u32, u32
     // functions: words no decoded instruction covers) or as an instruction's operand (window
     // procedures, callbacks). One at a time, so one found inside another's code does not
     // split it.
+    //
+    // Words in data sections and operands of decoded code come first, until they give nothing
+    // new; loose words in the code sections only after them: they are often bytes of code not
+    // decoded yet, and one taken first can claim bytes inside a real function (0x6f9fe8, a
+    // word in .text, sat inside 0x6f9f50, which only an operand of 0x7000a7 names, a function
+    // ScriptLibraryR's data points at).
     let data: Vec<u32> = img.sections.iter().filter(|s| !s.exec).flat_map(|s| words(img, s)).collect();
     let mut tried = HashSet::new();
     loop {
-        let covered = |a: u32| (a..a + 4).any(|b| seen.0.contains(&b) || seen.1.contains(&b));
-        let in_code: Vec<u32> = img
-            .sections
-            .iter()
-            .filter(|s| s.exec)
-            .flat_map(|s| (s.va..s.va + s.vsize.min(s.rsize)).step_by(4))
-            .filter(|&a| !covered(a))
-            .map(|a| img.u32(a))
-            .collect();
         let operands = seen.0.iter().filter_map(|&a| {
             let i = code.at(a).unwrap();
             (i.op_kinds().any(|k| k == OpKind::Immediate32)).then(|| i.immediate32())
         });
-        let mut wanted: Vec<u32> = data.iter().copied().chain(in_code).chain(operands.collect::<Vec<_>>()).filter(|&t| img.is_code(t) && tried.insert(t)).collect();
+        let mut wanted: Vec<u32> = data.iter().copied().chain(operands.collect::<Vec<_>>()).filter(|&t| img.is_code(t) && tried.insert(t)).collect();
+        if wanted.is_empty() {
+            let covered = |a: u32| (a..a + 4).any(|b| seen.0.contains(&b) || seen.1.contains(&b));
+            wanted = img
+                .sections
+                .iter()
+                .filter(|s| s.exec)
+                .flat_map(|s| (s.va..s.va + s.vsize.min(s.rsize)).step_by(4))
+                .filter(|&a| !covered(a))
+                .map(|a| img.u32(a))
+                .filter(|&t| img.is_code(t) && tried.insert(t))
+                .collect();
+        }
         if wanted.is_empty() {
             break;
         }
