@@ -11,9 +11,6 @@ pub fn active() -> bool {
     false
 }
 
-/// Frame statistics (none yet).
-pub fn stats() {}
-
 /// The camera, for marks in input recordings (not known yet).
 pub fn camera_text() -> Option<String> {
     None

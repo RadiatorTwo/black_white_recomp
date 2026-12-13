@@ -479,7 +479,33 @@ impl App {
                 }
             });
         });
+        use black_white_recomp::platform::frame_limit as limit;
+        let mut vsync = display::get(&dir, "VSync").unwrap_or(1).min(1) == 1;
+        row(ui, "VSync", &mut |ui| {
+            ui.checkbox(&mut vsync, "Pictures change at the display's refresh (no tearing)");
+        });
+        let mut pace = display::get(&dir, "DisplayPace").unwrap_or(1).min(1) == 1;
+        row(ui, "Display pace", &mut |ui| {
+            ui.checkbox(&mut pace, "With VSync pictures keep to the display's own refreshes");
+        });
+        let old_max = display::get(&dir, "MaxFps").filter(|v| limit::CHOICES.contains(v)).unwrap_or(limit::DISPLAY);
+        let mut max = old_max;
+        row(ui, "Max FPS", &mut |ui| {
+            ComboBox::from_id_salt("maxfps").selected_text(limit::max_fps_name(max)).width(220.0).show_ui(ui, |ui| {
+                for n in limit::CHOICES {
+                    ui.selectable_value(&mut max, n, limit::max_fps_name(n));
+                }
+            });
+        });
+        let mut fps = display::get(&dir, "ShowFps").unwrap_or(0).min(1) == 1;
+        row(ui, "Show FPS", &mut |ui| {
+            ui.checkbox(&mut fps, "Frames a second in the corner (F12 in the game)");
+        });
         let changes = [
+            ("VSync", vsync as u32, display::get(&dir, "VSync").unwrap_or(1).min(1)),
+            ("DisplayPace", pace as u32, display::get(&dir, "DisplayPace").unwrap_or(1).min(1)),
+            ("MaxFps", max, old_max),
+            ("ShowFps", fps as u32, display::get(&dir, "ShowFps").unwrap_or(0).min(1)),
             ("TextureFilter", filter, display::get(&dir, "TextureFilter").unwrap_or(16)),
             ("RenderSize", size.map_or(0, |(w, h)| w << 16 | h), packed),
             ("Fullscreen", full as u32, display::get(&dir, "Fullscreen").unwrap_or(0).min(1)),

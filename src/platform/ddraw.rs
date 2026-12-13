@@ -1005,22 +1005,34 @@ fn pictures_between(from: Instant, due: Instant) -> bool {
     }
 }
 
+/// WaitForVerticalBlank: no wait, the Flips are paced by `frame_limit` (with BW_MENU_FPS by
+/// the old fixed refresh).
 fn dd_wait_for_vertical_blank(_: &mut Cpu) -> u32 {
-    vertical_blank(false);
+    if fixed_refresh() {
+        vertical_blank(false);
+    }
     OK
+}
+
+/// BW_MENU_FPS=<n>: Flips and WaitForVerticalBlank wait for a fixed refresh of n a second
+/// (the old pace; tests), instead of `frame_limit`'s.
+fn fixed_refresh() -> bool {
+    static FIXED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FIXED.get_or_init(|| std::env::var_os("BW_MENU_FPS").is_some())
 }
 
 fn s_flip(c: &mut Cpu) -> u32 {
     let this = arg(c, 0);
     let back = dd().surfaces.get(&this).map_or(0, |s| s.back);
-    // missions draw as often as they can (or as `fps.rs` caps them)
-    if super::fps::active() {
-        super::d3d::menu_stop();
+    // the game takes its time step from the clock: its pictures come as `frame_limit` paces
+    // them (VSync, Max FPS); BW_MENU_FPS=<n> paces by the old fixed refresh instead
+    super::d3d::menu_step();
+    if fixed_refresh() {
+        vertical_blank(false);
     } else {
-        let whole = super::d3d::menu_step();
-        vertical_blank(whole && super::d3d::ahead(back));
+        super::frame_limit::pace();
     }
-    super::fps::stats();
+    super::stats::picture();
     // a picture Direct3D drew (all of a mission's) is shown from the GPU as it is, not read
     // back into the surface first: the surface's pixels stay behind until something reads them
     super::d3d::finish();

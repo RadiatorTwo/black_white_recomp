@@ -263,7 +263,25 @@ mipmaps for every game texture at upload (always, so a change never meets a text
 them) and samples LINEAR_MIPMAP_LINEAR plus TEXTURE_MAX_ANISOTROPY (clamped to GL's maximum)
 where the game's MINFILTER is linear; point sampling (blits, the game's choice) stays. The
 game gets no mip chains from `ddraw.rs` (no attached mipmap surfaces), so these are ours.
-The launcher's Display tab sets the same five values straight in `registry.txt`
+Frame display (2026-12-14, `stats.rs` from recomp_kit): frames a second, mean, longest and
+99th percentile frame time and a 4 s graph in the window's top left corner, counted at the
+game's Flips (`ddraw::s_flip`), drawn by `Gl::draw_stats` after the BW_SHOT read-back (not in
+shots). F12 (unbound in the game's defaults; DIK_F9 is its highest default F key), the menu's
+Show FPS and the launcher's checkbox; REG_DWORD `ShowFps`, `BW_STATS=0/1` overrides.
+Frame pace (2026-12-14, `frame_limit.rs` from recomp_kit's `frame_limit` + `tween::Pacer`):
+every Flip waits in `frame_limit::pace` (before, all waited for a fixed 60 Hz `vertical_blank`;
+`BW_MENU_FPS=<n>` still does that), WaitForVerticalBlank no longer waits. Settings `VSync`
+(swap interval 1), `DisplayPace` (with VSync: turns on the display's refreshes, from DWM's
+timing on the main display, else from the swaps' ends, `gl::swap_grid`), `MaxFps` (Display,
+30..360, Unlimited; default Display), in the F10 menu and the launcher; `BW_VSYNC`,
+`BW_DISPLAY_PACE`, `BW_MAX_FPS` override them. Two changes to the kit's pacer: behind (the game
+slower than the limit) it does not wait for a grid point (a 9 ms menu on 240 Hz came at 58 fps),
+and it leaves the measured time from the pace to the swap (`before_swap`; resolve, copy, window
+drawn) before the grid point (60 fps with VSync on 240 Hz came at 51). Measured on the 240 Hz
+second display, menu: VSync+60 exactly 60, VSync+Display ~100 (the menu's own speed), Unlimited
+100-500. The world at high rates was not checked (scripted clicks do not reach the main menu at
+2560x1440; the game's hand stays top left). The log names the display: `display: 240.00 Hz`.
+The launcher's Display tab sets the same nine values straight in `registry.txt`
 (`launcher/src/display.rs`, read and written each time).
 Resolution without a restart (experimental, `BW_HOT_SCREEN=1`): the game's display object
 0xe85050 has SetMode(w, h, depth) 0x7ddc40 (thiscall; called at start 0x64306a, and by case 1

@@ -47,7 +47,41 @@ impl Row {
 
 /// The pages of Black & White's menu.
 pub fn pages() -> Vec<Page> {
-    vec![Page { title: "Display", rows: vec![fullscreen(), window_size(), colour_depth(), anti_aliasing(), texture_filter()] }]
+    vec![Page { title: "Display", rows: vec![fullscreen(), window_size(), colour_depth(), anti_aliasing(), texture_filter(), vsync(), display_pace(), max_fps(), show_fps()] }]
+}
+
+fn on_off(name: &'static str, note: &'static str, get: fn() -> bool, set: fn(bool)) -> Row {
+    Row::choice(name, note, move || (vec!["Off".into(), "On".into()], get() as usize), move |k| set(k == 1))
+}
+
+fn vsync() -> Row {
+    on_off("VSync", "Pictures change at the display's refresh (no tearing)", super::frame_limit::vsync, super::frame_limit::set_vsync)
+}
+
+fn display_pace() -> Row {
+    on_off(
+        "Display pace",
+        "With VSync pictures keep to the display's own refreshes. Off: by the clock (a periodic stutter)",
+        super::frame_limit::display_pace,
+        super::frame_limit::set_display_pace,
+    )
+}
+
+fn max_fps() -> Row {
+    Row::choice(
+        "Max FPS",
+        "The most pictures a second. Display: as many as the display shows (Unlimited with VSync too)",
+        || {
+            let c = super::frame_limit::CHOICES;
+            let cur = super::frame_limit::max_fps();
+            (c.iter().map(|&n| super::frame_limit::max_fps_name(n)).collect(), c.iter().position(|&n| n == cur).unwrap_or(0))
+        },
+        |k| super::frame_limit::set_max_fps(super::frame_limit::CHOICES[k]),
+    )
+}
+
+fn show_fps() -> Row {
+    on_off("Show FPS", "Frames a second and frame times in the top left corner (F12 too)", super::stats::on, super::stats::set)
 }
 
 fn texture_filter() -> Row {

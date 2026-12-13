@@ -37,6 +37,72 @@ pub struct Gl {
     /// its pixels left and right of the game's screen (widescreen in missions): input
     /// positions are in the screen's pixels between them
     pub margin: f32,
+    /// the frame display's texture, made when it is first shown
+    stats: Option<glow::Texture>,
+    /// the swap interval in effect (0: no vsync)
+    vsync: u32,
+}
+
+/// The refreshes of the window's display as the swaps end, followed like a PLL: a refresh
+/// (`at`), the time between two (`every`, from the display's rate and corrected by the swaps:
+/// Windows says 59 for 59.94 Hz) and how many swaps fell on it, less those off it.
+struct Grid {
+    at: std::time::Instant,
+    every: f64,
+    good: u32,
+    /// `good` reached `GRID_GOOD` once: used until it is 0
+    locked: bool,
+}
+
+static GRID: std::sync::Mutex<Option<Grid>> = std::sync::Mutex::new(None);
+
+/// Swaps on the grid (less those off it) before it is used.
+const GRID_GOOD: u32 = 30;
+
+/// A swap (vsync, waited for) ended at `t`: the grid moves a little towards it. A swap off the
+/// grid (one that did not wait: a hitch) counts against it.
+fn note_swap(t: std::time::Instant) {
+    let Some(hz) = super::window::refresh_hz() else {
+        *GRID.lock().unwrap() = None;
+        return;
+    };
+    let nominal = 1.0 / hz;
+    let mut g = GRID.lock().unwrap();
+    if let Some(gr) = g.as_mut().filter(|gr| (gr.every / nominal - 1.0).abs() < 0.03) {
+        let x = t.saturating_duration_since(gr.at).as_secs_f64() / gr.every;
+        let (k, r) = (x.round(), x - x.round());
+        if k >= 1.0 && r.abs() < 0.25 {
+            // the refresh it fell on, a fifth of the way towards it; the period a little
+            gr.at += std::time::Duration::from_secs_f64((k + 0.2 * r) * gr.every);
+            gr.every += 0.02 * r * gr.every / k;
+            gr.good = (gr.good + 1).min(4 * GRID_GOOD);
+            gr.locked |= gr.good >= GRID_GOOD;
+            return;
+        }
+        gr.good = gr.good.saturating_sub(1);
+        if gr.good > 0 {
+            return;
+        }
+    }
+    *g = Some(Grid { at: t, every: nominal, good: 0, locked: false });
+}
+
+/// The refreshes of the window's display from the swaps' ends (`note_swap`): one of them and
+/// the time between two, as `window::vblank` gives the compositor's. None until enough swaps
+/// fell on the grid, or when they stopped (no vsync, nothing shown for a while).
+pub fn swap_grid() -> Option<(std::time::Instant, std::time::Duration)> {
+    let g = GRID.lock().unwrap();
+    let gr = g.as_ref()?;
+    (gr.locked && gr.at.elapsed() < std::time::Duration::from_millis(200)).then(|| (gr.at, std::time::Duration::from_secs_f64(gr.every)))
+}
+
+/// The swap interval asked for (`frame_limit`): 1 with vsync, 0 without; used from the next swap.
+static VSYNC: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Vsync on or off, from the next swap. The pace stays `frame_limit`'s: while the game is
+/// slower than the display the driver queues a picture and the swap returns at once.
+pub fn set_vsync(on: bool) {
+    VSYNC.store(on as u32, std::sync::atomic::Ordering::Relaxed);
 }
 
 pub fn compile(gl: &glow::Context, vs: &str, fs: &str) -> glow::Program {
@@ -142,7 +208,7 @@ impl Gl {
         let sattrs = win.build_surface_attributes(Default::default()).expect("surface attributes");
         let surface = unsafe { display.create_window_surface(&config, &sattrs) }.expect("cannot create the GL surface");
         let context = context.make_current(&surface).expect("cannot make the GL context current");
-        // the game paces itself
+        // no vsync until `frame_limit` asks for it (`VSYNC`)
         let _ = surface.set_swap_interval(&context, SwapInterval::DontWait);
         let gl = unsafe { glow::Context::from_loader_function_cstr(|s| display.get_proc_address(s)) };
         let blit = compile(&gl, BLIT_VS, BLIT_FS);
@@ -168,6 +234,8 @@ impl Gl {
             video_rect: None,
             shown: (frame, 640, 480, true, 1.0),
             margin: 0.0,
+            stats: None,
+            vsync: 0,
         };
         (win, g)
     }
@@ -306,7 +374,59 @@ impl Gl {
                 .collect();
             (px, rw as u32, rh as u32)
         });
+        // the frame display, after the screenshot
+        if super::stats::on() {
+            self.draw_stats(w, h);
+        }
+        let vsync = VSYNC.load(std::sync::atomic::Ordering::Relaxed);
+        if vsync != self.vsync {
+            self.vsync = vsync;
+            let interval = match NonZeroU32::new(vsync) {
+                Some(n) => SwapInterval::Wait(n),
+                None => SwapInterval::DontWait,
+            };
+            let _ = self.surface.set_swap_interval(&self.context, interval);
+        }
+        super::frame_limit::before_swap();
         let _ = self.surface.swap_buffers(&self.context);
+        if vsync != 0 && super::frame_limit::display_pace() {
+            // each swap waits for its refresh: nothing queued ahead of the screen, and the
+            // swaps' ends give the refreshes of the window's display (`swap_grid`)
+            unsafe { self.gl.finish() };
+            note_swap(std::time::Instant::now());
+        }
         out
+    }
+
+    /// The frame display (`stats.rs`) in the top left corner, twice its size from 900 rows on.
+    fn draw_stats(&mut self, w: u32, h: u32) {
+        let gl = &self.gl;
+        let t = *self.stats.get_or_insert_with(|| texture(gl, false));
+        if let Some(px) = super::stats::pixels() {
+            upload(gl, t, &px, super::stats::W as u32, super::stats::H as u32);
+        }
+        let scale = if h >= 900 { 2.0 } else { 1.0 };
+        let (x0, y0) = (-1.0 + 2.0 * 8.0 / w as f32, 1.0 - 2.0 * 8.0 / h as f32);
+        let (x1, y1) = (x0 + 2.0 * super::stats::W as f32 * scale / w as f32, y0 - 2.0 * super::stats::H as f32 * scale / h as f32);
+        unsafe {
+            let u = |n: &str| gl.get_uniform_location(self.blit, n);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            gl.viewport(0, 0, w as i32, h as i32);
+            gl.use_program(Some(self.blit));
+            gl.bind_vertex_array(Some(self.vao));
+            gl.active_texture(glow::TEXTURE0);
+            gl.color_mask(true, true, true, false);
+            gl.uniform_4_f32(u("rect").as_ref(), x0, y1, x1, y0);
+            gl.uniform_1_i32(u("tex").as_ref(), 0);
+            gl.uniform_1_i32(u("words").as_ref(), 1);
+            gl.uniform_1_i32(u("flip").as_ref(), 0);
+            gl.uniform_1_f32(u("gamma").as_ref(), 1.0);
+            gl.enable(glow::BLEND);
+            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+            gl.bind_texture(glow::TEXTURE_2D, Some(t));
+            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+            gl.disable(glow::BLEND);
+            gl.color_mask(true, true, true, true);
+        }
     }
 }
