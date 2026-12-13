@@ -12,6 +12,7 @@ pub mod iso;
 pub mod jit;
 pub mod lift;
 pub mod mscab;
+pub mod nsis;
 pub mod rt;
 pub mod rtpatch;
 pub mod setup;

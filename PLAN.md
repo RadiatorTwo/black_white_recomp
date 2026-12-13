@@ -2,6 +2,10 @@
 
 ## Done
 
+- 2026-12-13: Patch 1.42 read straight from its NSIS installer (`nsis.rs`,
+  `setup::patch_nsis`); the install example needs only the disc image and the two patch EXEs.
+  Same 982 files as before (MD5).
+
 - 2026-11-04: Disc analysis: InstallShield 6 cabs, SafeDisc 2 on both retail EXEs; patch 1.42
   gives an unprotected `runblack.exe`.
 - 2026-11-04: Game folder without the installer: `iso.rs`, `iscab.rs`, `setup.rs`,
@@ -27,7 +31,7 @@
 ## Current state (2026-11-05): name login takes input
 
 `examples/install` makes the whole game folder: disc -> patch 1.20 (`setup::patch_120`, its
-own patchw32.dll recompiled) -> patch 1.42. The game loads in ~5 s (code cache) and shows the name login, which takes
+own patchw32.dll recompiled) -> patch 1.42 (from its installer, `nsis.rs`). The game loads in ~5 s (code cache) and shows the name login, which takes
 mouse and keyboard. The
 registry values changed for the failed 1.20-installer attempt are restored (HKCU GameVersion
 142, GameDir removed); an HKLM GameDir key the user added as admin may remain.

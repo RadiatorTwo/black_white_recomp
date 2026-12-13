@@ -27,8 +27,9 @@ In the project root (user's copies):
 - `Black & White - Insel der Kreaturen (Germany).bin/.cue`: the add-on, same layout.
 - `black_white_patch_v1_20.exe`: official patch 1.20, RTPatch (its EXE still SafeDisc); its
   new files are needed, applied by `setup::patch_120`.
-- `black_white_patch_v1_42.exe`: unofficial patch (Handsome Matt, bwfiles.com, 2019), installed
-  by the user into `Patch1.42/` (18 files). Its `runblack.exe` has no SafeDisc.
+- `black_white_patch_v1_42.exe`: unofficial patch (Handsome Matt, bwfiles.com, 2019), an NSIS
+  3.04 installer of 18 files (`src/nsis.rs` reads them; the user's own install of it is in
+  `Patch1.42/`, identical). Its `runblack.exe` has no SafeDisc.
 
 Both discs hold InstallShield 6 cabinets (`DATA1.HDR`, `DATA1.CAB`, `DATA2.CAB`), not loose
 files. The retail `runblack.exe` (SafeDisc 2.10.030) and `CreatureIsle.exe` (SafeDisc 2.51.020)
@@ -49,7 +50,9 @@ game's DLLs IFC22, LHLogR, LHaudiodllR, LHMultiplayerR, LHDialogLib, wearasr, bi
   `[u16 length][raw deflate]`), MD5-checked. Offsets are documented in the code.
 - `src/setup.rs`: `install` puts every file of the groups below `<TARGETDIR>` where the
   setup would (files beside the cabs come from the disc); `patch_120` applies the official
-  patch 1.20 without its installer (below); `overlay` copies the patch 1.42 folder over it.
+  patch 1.20 without its installer (below); `patch_nsis` puts the files of the patch 1.42
+  installer over it (`src/nsis.rs`: NSIS 3, ANSI, zlib; the files after a SetOutPath to the
+  install folder, not to `$PLUGINSDIR`), `overlay` a folder of them.
 - Patch 1.20 (needed: patch 1.42 expects it, e.g. `Scripts\InfoScriptMultiplayer2.txt`):
   `black_white_patch_v1_20.exe` is an InstallShield "Package for the Web": an EXE with an
   MS cabinet (`src/mscab.rs`, MSZIP) holding `Disk1` of an InstallShield 6 setup (`iscab`).
@@ -60,9 +63,9 @@ game's DLLs IFC22, LHLogR, LHaudiodllR, LHMultiplayerR, LHDialogLib, wearasr, bi
   ends by raising an exception for its own SEH handler, which our runtime cannot catch.
   Success is read from RTPatch's messages (`user32::PRINT_FORMATTED`). The real installer
   failed (BW_NOT_INSTALLED although GameDir/GameVersion were in HKCU) and is not needed.
-- `cargo run --release --example install -- [image] [patch 1.20 exe] [patch folder] [out]`
-  (defaults: main disc, `black_white_patch_v1_20.exe`, `Patch1.42`, `game_files/BlackWhite`;
-  `-` skips a patch): 986 files from the disc, 23 RTPatch patches, 18 files of 1.42, ~5 s.
+- `cargo run --release --example install -- [image] [patch 1.20 exe] [patch 1.42] [out]`
+  (defaults: main disc, `black_white_patch_v1_20.exe`, `black_white_patch_v1_42.exe` (or a
+  folder of its files), `game_files/BlackWhite`; `-` skips a patch): 986 files from the disc, 23 RTPatch patches, 18 files of 1.42, ~5 s.
 - `src/game.rs`: loads `runblack.exe` and the DLLs (`DLLS`: each at its own base, moved by
   its relocations) as one image; seeds are the entries and the DLLs' exports. `SELFMOD` is
   marked as code (see below).

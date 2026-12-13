@@ -1,8 +1,8 @@
 //! Making the game folder without running any installer: the files of the InstallShield
 //! cabinets on the CD image go where the setup puts them (the file groups below
 //! `<TARGETDIR>`), the files beside the cabs that the groups list are copied from the disc;
-//! then the official patch 1.20 (`patch_120`), then a patch folder (its files as installed,
-//! the unofficial v1.42 without SafeDisc, which needs 1.20 first) is copied over them.
+//! then the official patch 1.20 (`patch_120`), then the unofficial v1.42 (without SafeDisc,
+//! needs 1.20 first): its installer's files (`patch_nsis`) or a folder of them (`overlay`).
 
 use crate::iscab::{self, Header, INVALID};
 use crate::iso::{Entry, Iso};
@@ -147,6 +147,21 @@ fn clear_read_only(dir: &Path) {
             }
         }
     }
+}
+
+/// Put the files of the Nullsoft installer `exe` (the unofficial patch 1.42) over `out`,
+/// without running it (`nsis`).
+pub fn patch_nsis(exe: &Path, out: &Path, progress: &mut impl FnMut(&Path)) -> Result<Report, String> {
+    let bytes = std::fs::read(exe).map_err(|e| format!("{}: {e}", exe.display()))?;
+    let mut report = Report::default();
+    for (name, data) in crate::nsis::files(&bytes).map_err(|e| format!("{}: {e}", exe.display()))? {
+        let dst = name.split('\\').fold(out.to_path_buf(), |p, part| p.join(part));
+        write(&dst, &data)?;
+        progress(&dst);
+        report.files += 1;
+        report.bytes += data.len() as u64;
+    }
+    Ok(report)
 }
 
 /// Copy the folder `from` with everything in it over `out`.

@@ -1,7 +1,8 @@
 //! Makes the game folder from the CD image and the patches:
-//! `cargo run --release --example install -- [image.bin] [patch 1.20 exe] [patch folder] [out]`
-//! (defaults: `Black & White (Germany).bin`, `black_white_patch_v1_20.exe`, `Patch1.42`,
-//! `game_files/BlackWhite`; `-` for a patch skips it: `- -` leaves the disc's files only).
+//! `cargo run --release --example install -- [image.bin] [patch 1.20 exe] [patch 1.42] [out]`
+//! (defaults: `Black & White (Germany).bin`, `black_white_patch_v1_20.exe`,
+//! `black_white_patch_v1_42.exe`, `game_files/BlackWhite`; patch 1.42 is its installer or a
+//! folder of its installed files; `-` for a patch skips it: `- -` leaves the disc's files only).
 
 use black_white_recomp::{rtpatch, setup};
 use std::path::PathBuf;
@@ -11,7 +12,7 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let disc = PathBuf::from(args.next().unwrap_or("Black & White (Germany).bin".into()));
     let p120 = PathBuf::from(args.next().unwrap_or("black_white_patch_v1_20.exe".into()));
-    let patch = PathBuf::from(args.next().unwrap_or("Patch1.42".into()));
+    let patch = PathBuf::from(args.next().unwrap_or("black_white_patch_v1_42.exe".into()));
     let out = PathBuf::from(args.next().unwrap_or("game_files/BlackWhite".into()));
     let mut shown = 0;
     let mut progress = |_: &std::path::Path| {
@@ -28,7 +29,8 @@ fn main() {
         println!("patch 1.20: {}", summary.join("; "));
     }
     if patch.as_os_str() != "-" {
-        let r = setup::overlay(&patch, &out, &mut progress).unwrap_or_else(|e| panic!("{e}"));
-        println!("patch: {} files, {} bytes", r.files, r.bytes);
+        let r = if patch.is_dir() { setup::overlay(&patch, &out, &mut progress) } else { setup::patch_nsis(&patch, &out, &mut progress) };
+        let r = r.unwrap_or_else(|e| panic!("{e}"));
+        println!("patch 1.42: {} files, {} bytes", r.files, r.bytes);
     }
 }
