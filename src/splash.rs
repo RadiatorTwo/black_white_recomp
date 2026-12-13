@@ -1,10 +1,17 @@
 //! The window shown at start: what happens until the game's own window opens (loading and
 //! compiling the game), or why the game cannot start; the text goes to stderr too. Windows: a
 //! plain Win32 window on its own thread, so it keeps answering while we work. Elsewhere only
-//! stderr. None with BW_BATCH set (tests).
+//! stderr. None with BW_BATCH or BW_BACKGROUND set (tests).
+
+/// BW_BACKGROUND=1 (test runs): no start window, the game's window on a monitor other than the
+/// main one and without taking the focus, so the user can keep working.
+pub fn background() -> bool {
+    std::env::var_os("BW_BACKGROUND").is_some()
+}
 
 #[cfg(windows)]
 mod win {
+    use super::background;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
     use std::thread::JoinHandle;
@@ -33,7 +40,7 @@ mod win {
 
     pub fn show() {
         let mut t = THREAD.lock().unwrap_or_else(|e| e.into_inner());
-        if t.is_some() || std::env::var_os("BW_BATCH").is_some() {
+        if t.is_some() || std::env::var_os("BW_BATCH").is_some() || background() {
             return;
         }
         let (ready, wait) = std::sync::mpsc::channel();
@@ -224,7 +231,7 @@ mod win {
     }
 }
 
-/// Open the window (does nothing when it is open, or with BW_BATCH).
+/// Open the window (does nothing when it is open, or with BW_BATCH or BW_BACKGROUND).
 pub fn show() {
     #[cfg(windows)]
     win::show();

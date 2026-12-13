@@ -92,7 +92,10 @@ game's DLLs IFC22, LHLogR, LHaudiodllR, LHMultiplayerR, LHDialogLib, wearasr, bi
   functions; weights in `main.rs` `compile_progress`) until the game's window opens (`window.rs` `create` closes it), or
   why it cannot start (missing game folder, a panic before then) with a Close button. Messages
   go to the console it was started from, else to `black_white.log` next to the program.
-  `BW_BATCH=1`: no start window.
+  `BW_BATCH=1`: no start window. `BW_BACKGROUND=1` (test runs, from recomp_kit's
+  `--background`): no start window, the game's window on a monitor other than the main one,
+  centred, not activated and never fullscreen (a window of that monitor's size instead;
+  Alt+Enter and the menu's Fullscreen do nothing), so the user can keep working.
 
 ## The code (2026-11-04)
 

@@ -563,6 +563,12 @@ pub fn start_size(fullscreen: bool) -> (u32, u32) {
     }
 }
 
+/// A monitor other than the main one (BW_BACKGROUND), none with only one.
+fn other_monitor(el: &ActiveEventLoop) -> Option<winit::monitor::MonitorHandle> {
+    let main = el.primary_monitor();
+    el.available_monitors().find(|m| Some(m) != main.as_ref())
+}
+
 /// Borderless fullscreen on the display the window is on.
 fn borderless(w: &Window) -> winit::window::Fullscreen {
     winit::window::Fullscreen::Borderless(w.current_monitor())
@@ -628,25 +634,45 @@ impl App {
             .ok()
             .and_then(|v| v.split_once('x').and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?))))
             .or_else(super::display::chosen);
-        let attrs = Window::default_attributes().with_title(title);
+        // BW_BACKGROUND=1 (tests): on a monitor other than the main one, not activated, never
+        // fullscreen (that takes the focus): a window of the monitor's size instead
+        let background = crate::splash::background();
+        let away = background.then(|| other_monitor(el)).flatten();
+        let full = super::display::fullscreen();
+        let size = match &away {
+            Some(m) if full && size.is_none() => Some((m.size().width, m.size().height)),
+            _ => size,
+        };
+        let attrs = Window::default_attributes().with_title(title).with_active(!background);
         let attrs = match size {
             Some((w, h)) => attrs.with_inner_size(winit::dpi::PhysicalSize::new(w, h)),
             None => attrs.with_inner_size(LogicalSize::new(1280.0, 960.0)),
         };
-        // BW_MONITOR=1: opened on that display (0 the first; tests)
-        let attrs = match std::env::var("BW_MONITOR").ok().and_then(|v| v.parse::<usize>().ok()).and_then(|i| el.available_monitors().nth(i)) {
-            Some(m) => attrs.with_position(winit::dpi::PhysicalPosition::new(m.position().x + 50, m.position().y + 50)),
-            None => attrs,
+        let attrs = match &away {
+            Some(m) => {
+                let (p, s) = (m.position(), m.size());
+                let (w, h) = size.unwrap_or((1280, 960));
+                let x = p.x + (s.width as i32 - w as i32).max(0) / 2;
+                let y = p.y + (s.height as i32 - h as i32).max(0) / 2;
+                attrs.with_position(winit::dpi::PhysicalPosition::new(x, y))
+            }
+            None => match std::env::var("BW_MONITOR").ok().and_then(|v| v.parse::<usize>().ok()).and_then(|i| el.available_monitors().nth(i)) {
+                // BW_MONITOR=1: opened on that display (0 the first; tests)
+                Some(m) => attrs.with_position(winit::dpi::PhysicalPosition::new(m.position().x + 50, m.position().y + 50)),
+                None => attrs,
+            },
         };
         let (win, gl) = Gl::new(el, attrs);
         // fullscreen once the window is where Windows put it (made fullscreen right away, it
         // got the main display's size and could still be moved to another one)
-        if super::display::fullscreen() {
+        if full && !background {
             win.set_fullscreen(Some(borderless(&win)));
         }
         // to the front, while our start window still has the foreground (Windows lets only the
         // foreground's process bring a window forward)
-        win.focus_window();
+        if !background {
+            win.focus_window();
+        }
         self.window = Some(win);
         self.gl = Some(gl);
         crate::splash::close();
@@ -750,7 +776,10 @@ impl App {
         let Some(win) = &self.window else { return };
         match a {
             Action::Fullscreen(on) => {
-                win.set_fullscreen(on.then(|| borderless(win)));
+                // fullscreen takes the focus: never in the background (test runs)
+                if !crate::splash::background() {
+                    win.set_fullscreen(on.then(|| borderless(win)));
+                }
                 super::display::remember_fullscreen(on);
             }
             Action::Window(size) => {
@@ -841,7 +870,7 @@ impl ApplicationHandler for App {
                 let down = event.state == ElementState::Pressed;
                 if self.alt && matches!(event.physical_key, PhysicalKey::Code(KeyCode::Enter | KeyCode::NumpadEnter)) {
                     // Alt+Enter: borderless fullscreen on the window's display, or back
-                    if down && !event.repeat {
+                    if down && !event.repeat && !crate::splash::background() {
                         if let Some(w) = &self.window {
                             let full = w.fullscreen().is_some();
                             w.set_fullscreen((!full).then(|| borderless(w)));
