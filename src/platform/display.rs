@@ -9,6 +9,9 @@
 //! Fullscreen (borderless, on the window's display) is REG_DWORD `Fullscreen` (default off):
 //! the menu and Alt+Enter set it; the window starts that way.
 //!
+//! Colour depth is REG_DWORD `ColourDepth` (16 or 32, default 32): the game's ScreenD, read at
+//! its start (`advapi32::open`); a change takes effect at the next start.
+//!
 //! Antialiasing (`d3d.rs`: Direct3D's framebuffer multisampled) is REG_DWORD `Antialiasing`,
 //! the samples per pixel (0: off, default); `BW_MSAA=<samples>` overrides it.
 
@@ -66,6 +69,23 @@ pub fn fullscreen() -> bool {
 /// Save the fullscreen choice (Alt+Enter and the menu: the window switches itself).
 pub fn remember_fullscreen(on: bool) {
     advapi32::set_value("", "Fullscreen", 4, &(on as u32).to_le_bytes());
+}
+
+/// The colour depths offered.
+pub const DEPTHS: [u32; 2] = [16, 32];
+
+/// The game's colour depth (its ScreenD, read once at its start like ScreenW/ScreenH): 16 or
+/// 32 bits. At 32 its screen and render target are X8R8G8B8, no 16-bit dithering or banding.
+pub fn colour_depth() -> u32 {
+    match advapi32::value("", "ColourDepth").and_then(|(_, d)| Some(u32::from_le_bytes(d.get(..4)?.try_into().ok()?))) {
+        Some(16) => 16,
+        _ => 32,
+    }
+}
+
+/// Save the colour depth; the game takes it at its next start.
+pub fn set_colour_depth(bits: u32) {
+    advapi32::set_value("", "ColourDepth", 4, &bits.to_le_bytes());
 }
 
 static MSAA: AtomicU32 = AtomicU32::new(u32::MAX);

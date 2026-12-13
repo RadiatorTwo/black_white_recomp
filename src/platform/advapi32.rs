@@ -173,23 +173,28 @@ fn trace() -> bool {
 }
 
 /// The key patch 1.42's Setup.exe writes the game's screen into; the game reads it at start
-/// (0x642f49: ScreenW, ScreenH, default 800x600) through LHLogR's RegEnumValueA.
+/// (0x642f49: ScreenW, ScreenH, default 800x600; ScreenD, default 16) through LHLogR's
+/// RegEnumValueA.
 const SETUP_KEY: &str = "HKEY_CURRENT_USER\\Software\\Lionhead Studios Ltd\\Black & White\\BWSetup";
 
 /// Open a key (RegOpenKeyA, RegOpenKeyExA). The setup key gets the game's screen size from our
 /// resolution setting (`display::game_size`) first, so the game draws at it: 1.42 takes any
-/// size, wide ones too (its HUD and menus place themselves by the screen's size).
+/// size, wide ones too (its HUD and menus place themselves by the screen's size). Its depth
+/// comes from `display::colour_depth`.
 fn open(h: u32, sub: u32, out: u32) -> u32 {
     let Some(p) = reg().path(h, sub) else { return NOT_FOUND };
     if trace() {
         log!("reg: open {p}");
     }
     if p.eq_ignore_ascii_case(SETUP_KEY) {
+        // both read the registry: before it is locked here
         let (w, hh) = super::display::game_size();
+        let depth = super::display::colour_depth();
         let mut r = reg();
         let key = r.key_mut(&p);
         key.insert("ScreenW".into(), (REG_DWORD, w.to_le_bytes().to_vec()));
         key.insert("ScreenH".into(), (REG_DWORD, hh.to_le_bytes().to_vec()));
+        key.insert("ScreenD".into(), (REG_DWORD, depth.to_le_bytes().to_vec()));
     }
     let mut r = reg();
     if !r.exists(&p) {

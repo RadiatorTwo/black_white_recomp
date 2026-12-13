@@ -47,7 +47,20 @@ impl Row {
 
 /// The pages of Black & White's menu.
 pub fn pages() -> Vec<Page> {
-    vec![Page { title: "Display", rows: vec![fullscreen(), window_size(), anti_aliasing()] }]
+    vec![Page { title: "Display", rows: vec![fullscreen(), window_size(), colour_depth(), anti_aliasing()] }]
+}
+
+fn colour_depth() -> Row {
+    Row::choice(
+        "Colour depth",
+        "32 bit: no banding (the game takes it at its next start)",
+        || {
+            let c = display::DEPTHS;
+            let cur = c.iter().position(|&n| n == display::colour_depth()).unwrap_or(1);
+            (c.iter().map(|n| format!("{n} bit")).collect(), cur)
+        },
+        |k| display::set_colour_depth(display::DEPTHS[k]),
+    )
 }
 
 fn fullscreen() -> Row {

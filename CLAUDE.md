@@ -240,7 +240,10 @@ shots keep real time). The resolution is the game's own screen: the game reads
 1.42's Setup.exe writes them); `advapi32::open` fills them from `display::game_size` (the
 chosen size, else the window's at start, fullscreen the display's). 1.42 draws 3D, HUD and
 menus at any size, 16:9 included (natively wide, nothing stretched): a change takes effect at
-the next start, the window resizes at once. `Gl::hold` shows a copy of Direct3D's picture
+the next start, the window resizes at once. Colour depth (menu, `display::colour_depth`,
+default 32) is the game's ScreenD in the same key (its own default 16): DirectDraw offers 16-
+and 32-bit modes, the screen at 32 bits is X8R8G8B8 (`ddraw::screen_format`). Never read the
+registry while `advapi32::reg()` is locked (`open` reads the settings first): it deadlocks. `Gl::hold` shows a copy of Direct3D's picture
 (the game draws the next one into the same texture at once: the menu showed it black).
 
 Tools: `examples/dis.rs <folder> <addr|all>` (an address inside a function shows that

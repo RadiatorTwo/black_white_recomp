@@ -129,6 +129,11 @@ fn to_rgb(p: u16) -> u32 {
     e(r) << 16 | e(g) << 8 | e(b)
 }
 
+/// Pixel x of a row of a 16-bit (555) or 32-bit (X8R8G8B8) surface as 0RGB.
+fn rgb_at(row: u32, x: u32, bpp: u32) -> u32 {
+    if bpp == 32 { mem().rd32(row + 4 * x) & 0xff_ffff } else { to_rgb(mem().rd16(row + 2 * x)) }
+}
+
 /// When the primary surface changed without being shown yet. Blits only mark it: the game
 /// draws a screen in many blits, and showing each one makes the menu flicker as it builds up.
 /// It is shown when the game gets its messages again (`show_pending`), at a flip, or 50 ms
@@ -184,7 +189,7 @@ fn present(d: &DirectDraw) {
             out[(y * w + x) as usize] = if s.bpp == 8 {
                 pal.map_or(0, |p| p[m.rd8(a + sx as u32) as usize])
             } else {
-                to_rgb(m.rd16(a + 2 * sx as u32))
+                rgb_at(a, sx as u32, s.bpp)
             };
         }
     }
@@ -290,8 +295,21 @@ fn desc_size(p: u32) -> u32 {
     if mem().rd32(p) == 124 { 124 } else { 108 }
 }
 
-/// 16-bit 555 RGB: the format of surfaces that do not ask for one.
+/// 16-bit 555 RGB: the screen's format at 16 bits.
 const RGB555: [u32; 5] = [0x40, RMASK, GMASK, BMASK, 0];
+/// 32-bit X8R8G8B8: the screen's format at 32 bits (ScreenD 32, `display::colour_depth`).
+const XRGB8888: [u32; 5] = [0x40, 0xff_0000, 0xff00, 0xff, 0];
+
+/// The screen's format at `bpp` bits: the primary surface's, its back buffers' and that of
+/// surfaces that do not ask for one.
+fn screen_format(bpp: u32) -> [u32; 5] {
+    if bpp == 32 { XRGB8888 } else { RGB555 }
+}
+
+/// The display mode's depth (16 until the game sets a mode).
+fn screen_bpp(d: &DirectDraw) -> u32 {
+    d.mode.map_or(16, |m| m.2)
+}
 
 /// DDPIXELFORMAT flag: a FOURCC format; ours are the DXT ones, `fmt` [DDPF_FOURCC, fourcc, 0..]
 const DDPF_FOURCC: u32 = 4;
@@ -358,11 +376,11 @@ fn dd_create_surface(c: &mut Cpu) -> u32 {
     let mut d = dd();
     let obj = if caps & DDSCAPS_PRIMARYSURFACE != 0 {
         let (w, h, bpp) = d.mode.unwrap_or((DESKTOP_W, DESKTOP_H, 16));
-        let prim = new_surface(&mut d, w, h, bpp, RGB555, caps | DDSCAPS_VISIBLE | DDSCAPS_FRONTBUFFER | DDSCAPS_VIDEOMEMORY, v7);
+        let prim = new_surface(&mut d, w, h, bpp, screen_format(bpp), caps | DDSCAPS_VISIBLE | DDSCAPS_FRONTBUFFER | DDSCAPS_VIDEOMEMORY, v7);
         let backs = if flags & DDSD_BACKBUFFERCOUNT != 0 { m.rd32(desc + 0x14) } else { 0 };
         let mut prev = prim;
         for _ in 0..backs {
-            let b = new_surface(&mut d, w, h, bpp, RGB555, (caps & !(DDSCAPS_PRIMARYSURFACE | DDSCAPS_VISIBLE)) | DDSCAPS_BACKBUFFER | DDSCAPS_VIDEOMEMORY, v7);
+            let b = new_surface(&mut d, w, h, bpp, screen_format(bpp), (caps & !(DDSCAPS_PRIMARYSURFACE | DDSCAPS_VISIBLE)) | DDSCAPS_BACKBUFFER | DDSCAPS_VIDEOMEMORY, v7);
             d.surfaces.get_mut(&prev).unwrap().back = b;
             prev = b;
         }
@@ -375,6 +393,7 @@ fn dd_create_surface(c: &mut Cpu) -> u32 {
     } else {
         let w = if flags & DDSD_WIDTH != 0 { m.rd32(desc + 0xc) } else { 0 };
         let h = if flags & DDSD_HEIGHT != 0 { m.rd32(desc + 8) } else { 0 };
+        let screen = screen_bpp(&d);
         let (bpp, fmt) = if flags & DDSD_PIXELFORMAT != 0 {
             let pf = desc + 0x48;
             let fmt = [m.rd32(pf + 4), m.rd32(pf + 0x10), m.rd32(pf + 0x14), m.rd32(pf + 0x18), m.rd32(pf + 0x1c)];
@@ -384,11 +403,11 @@ fn dd_create_surface(c: &mut Cpu) -> u32 {
             } else {
                 match m.rd32(pf + 0xc) {
                     b @ (8 | 16 | 32) => (b, fmt),
-                    _ => (16, RGB555),
+                    _ => (screen, screen_format(screen)),
                 }
             }
         } else {
-            (16, RGB555)
+            (screen, screen_format(screen))
         };
         if w == 0 || h == 0 {
             log!("warn: CreateSurface without a size (flags {flags:#x}, caps {caps:#x})");
@@ -417,7 +436,7 @@ fn mode_desc(p: u32, size: u32, w: u32, h: u32, bpp: u32) {
     m.wr32(p + 0xc, w);
     m.wr32(p + 0x10, w * bpp / 8);
     m.wr32(p + 0x18, 60);
-    pixel_format(p + 0x48, bpp, RGB555);
+    pixel_format(p + 0x48, bpp, screen_format(bpp));
 }
 
 fn pixel_format(p: u32, bpp: u32, fmt: [u32; 5]) {
@@ -440,17 +459,19 @@ fn pixel_format(p: u32, bpp: u32, fmt: [u32; 5]) {
     }
 }
 
-/// The display modes offered: the game's resolution list (index 0-9) at 16 bits.
+/// The display modes offered: the game's resolution list (index 0-9) at 16 and 32 bits.
 const MODES: [(u32, u32); 11] =
     [(320, 240), (400, 300), (512, 384), (640, 400), (640, 480), (800, 600), (960, 720), (1024, 768), (1120, 840), (1152, 864), (1280, 960)];
 
 fn enum_display_modes(c: &mut Cpu, size: u32) -> u32 {
     let (ctx, cb) = (arg(c, 3), arg(c, 4));
     let desc = alloc(size);
-    for (w, h) in MODES {
-        mode_desc(desc, size, w, h, 16);
-        if guest_call(c, cb, &[desc, ctx]) == 0 {
-            break;
+    'all: for bpp in [16, 32] {
+        for (w, h) in MODES {
+            mode_desc(desc, size, w, h, bpp);
+            if guest_call(c, cb, &[desc, ctx]) == 0 {
+                break 'all;
+            }
         }
     }
     free(desc);
@@ -1203,19 +1224,18 @@ pub fn get_pixel(surface: u32, x: i32, y: i32) -> Option<u32> {
     Some(if s.bpp == 8 {
         d.palettes.get(&s.palette).map_or(0, |p| p[mem().rd8(a + x as u32) as usize])
     } else {
-        to_rgb(mem().rd16(a + 2 * x as u32))
+        rgb_at(a, x as u32, s.bpp)
     })
 }
 
-/// Set a surface's pixel from 0RGB (8-bit surfaces: not supported).
+/// Set a surface's pixel from 0RGB, in its format (8-bit surfaces: not supported).
 pub fn set_pixel(surface: u32, x: i32, y: i32, rgb: u32) {
     let d = dd();
     let Some(s) = d.surfaces.get(&surface) else { return };
-    if x < 0 || y < 0 || x as u32 >= s.w || y as u32 >= s.h || s.bpp != 16 {
+    if x < 0 || y < 0 || x as u32 >= s.w || y as u32 >= s.h || !matches!(s.bpp, 16 | 32) || dxt(s).is_some() {
         return;
     }
-    let p = (rgb >> 19 & 31) << 10 | (rgb >> 11 & 31) << 5 | (rgb >> 3 & 31);
-    mem().wr16(s.pixels + y as u32 * s.pitch + 2 * x as u32, p as u16);
+    put(s.pixels + y as u32 * s.pitch, x as u32, s.bpp, pack(0xff00_0000 | rgb, &s.fmt));
 }
 
 fn s_get_dd_interface(c: &mut Cpu) -> u32 {
