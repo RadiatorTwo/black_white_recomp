@@ -194,7 +194,7 @@ pub fn header(ui: &mut Ui, version: &str) {
     let title = p.text(pos2(x, rect.top() + 4.0), Align2::LEFT_TOP, "Black", display_bold(28.0), PARCHMENT);
     let amp = p.text(pos2(title.right() + 8.0, rect.top() + 4.0), Align2::LEFT_TOP, "&", display_bold(28.0), GOLD);
     p.text(pos2(amp.right() + 8.0, rect.top() + 4.0), Align2::LEFT_TOP, "White", display_bold(28.0), Color32::from_rgb(196, 58, 52));
-    p.text(pos2(x + 2.0, rect.bottom() - 4.0), Align2::LEFT_BOTTOM, "In Rust neu kompiliert  ·  Launcher", display(12.0), DIM);
+    p.text(pos2(x + 2.0, rect.bottom() - 4.0), Align2::LEFT_BOTTOM, "Recompiled in Rust  ·  Launcher", display(12.0), DIM);
     p.text(rect.right_center(), Align2::RIGHT_CENTER, format!("v{version}"), display(13.0), DIM);
 }
 

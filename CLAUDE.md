@@ -75,7 +75,7 @@ game's DLLs IFC22, LHLogR, LHaudiodllR, LHMultiplayerR, LHDialogLib, wearasr, bi
   `rtpatch::child_if_asked` first (RTPatch runs in a child of the launcher). Play starts
   `black_white_recomp[.exe]` next to it or in a `target/release` above it, with the game folder.
   Backups (`backups/`): `registry.txt` and `Profiles/` (saved games, creatures). Look in
-  `theme.rs` (Cinzel, OFL, `assets/`); German texts. `launcher.cfg` next to it.
+  `theme.rs` (Cinzel, OFL, `assets/`); English texts. `launcher.cfg` next to it.
   `cargo build --release --manifest-path launcher/Cargo.toml`, `cargo test` there.
 - `src/game.rs`: loads `runblack.exe` and the DLLs (`DLLS`: each at its own base, moved by
   its relocations) as one image; seeds are the entries and the DLLs' exports. `SELFMOD` is
@@ -86,6 +86,12 @@ game's DLLs IFC22, LHLogR, LHaudiodllR, LHMultiplayerR, LHDialogLib, wearasr, bi
   comes. `BW_COUNT=<file>`: functions count their calls. `jit::Stats::incomplete` lists the
   functions with unsupported instructions.
 - `src/platform/` (from rustschweine, 2026-11-04) and `src/main.rs`: see below.
+- Start window (2026-12-13, `src/splash.rs`, from recomp_kit's win32 crate, Windows only): a
+  release build has no console (`windows_subsystem`); a small Win32 window shows "Loading",
+  "Compiling", "Starting" until the game's window opens (`window.rs` `create` closes it), or
+  why it cannot start (missing game folder, a panic before then) with a Close button. Messages
+  go to the console it was started from, else to `black_white.log` next to the program.
+  `BW_BATCH=1`: no start window.
 
 ## The code (2026-11-04)
 

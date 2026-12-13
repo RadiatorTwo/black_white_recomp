@@ -141,7 +141,7 @@ fn disc_file(image: &Path) -> Result<PathBuf, String> {
                 None => rest.split_whitespace().next()?.to_string(),
             })
         })
-        .ok_or_else(|| format!("{}: keine FILE-Zeile", image.display()))?;
+        .ok_or_else(|| format!("{}: no FILE line", image.display()))?;
     Ok(image.parent().unwrap_or(Path::new(".")).join(name))
 }
 
@@ -198,9 +198,9 @@ impl App {
         fill(&mut settings.patch142, found_patch142);
         let state = installed(&dir);
         let status = match state {
-            Installed::Yes => "Bereit.".into(),
-            Installed::Unpatched => "Das Spiel ist ohne Patch 1.42 installiert: bitte neu installieren.".into(),
-            Installed::No => "Wähle das CD-Image und die beiden Patches, dann Installieren oder Spielen.".into(),
+            Installed::Yes => "Ready.".into(),
+            Installed::Unpatched => "The game is installed without patch 1.42: please install it again.".into(),
+            Installed::No => "Choose the CD image and the two patches, then Install or Play.".into(),
         };
         let mut app = App {
             tab: 0,
@@ -233,7 +233,7 @@ impl App {
 
     fn save_settings(&mut self) {
         if let Err(e) = self.settings.save(&home()) {
-            self.say(format!("Die Einstellungen des Launchers lassen sich nicht speichern: {e}"), true);
+            self.say(format!("Cannot save the launcher's settings: {e}"), true);
         }
     }
 
@@ -241,11 +241,11 @@ impl App {
     fn missing(&self) -> Option<&'static str> {
         let s = &self.settings;
         if !Path::new(s.image.trim()).is_file() {
-            Some("Wähle zuerst ein Image deiner Black & White-CD.")
+            Some("Choose an image of your Black & White CD first.")
         } else if !Path::new(s.patch120.trim()).is_file() {
-            Some("Patch 1.20 fehlt (black_white_patch_v1_20.exe).")
+            Some("Patch 1.20 is missing (black_white_patch_v1_20.exe).")
         } else if !Path::new(s.patch142.trim()).exists() {
-            Some("Patch 1.42 fehlt (black_white_patch_v1_42.exe oder der Ordner seiner Dateien).")
+            Some("Patch 1.42 is missing (black_white_patch_v1_42.exe or the folder of its files).")
         } else {
             None
         }
@@ -262,11 +262,11 @@ impl App {
         }
         let program = program();
         if play && program.is_none() {
-            self.say(format!("Das Programm des Spiels fehlt: {PROGRAM}{} neben dem Launcher.", std::env::consts::EXE_SUFFIX), true);
+            self.say(format!("The game's program is missing: {PROGRAM}{} next to the launcher.", std::env::consts::EXE_SUFFIX), true);
             return;
         }
         self.busy = true;
-        self.say(if install { "Installiere das Spiel..." } else { "Starte das Spiel..." }, false);
+        self.say(if install { "Installing the game..." } else { "Starting the game..." }, false);
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         let s = self.settings.clone();
         let dir = self.dir.clone();
@@ -284,17 +284,17 @@ impl App {
                         move |_: &Path| {
                             count += 1;
                             if count % 25 == 0 {
-                                let _ = tx.send(Msg::Progress(format!("{stage}: {count} Dateien")));
+                                let _ = tx.send(Msg::Progress(format!("{stage}: {count} files")));
                                 ctx.request_repaint();
                             }
                         }
                     };
                     let disc = disc_file(Path::new(s.image.trim()))?;
-                    send(Msg::Progress("CD-Image: Dateien entpacken...".into()));
-                    let r = setup::install(&disc, &dir, step("CD-Image"))?;
-                    send(Msg::Progress(format!("CD-Image: {} Dateien. Patch 1.20 wird angewendet...", r.files)));
+                    send(Msg::Progress("CD image: unpacking files...".into()));
+                    let r = setup::install(&disc, &dir, step("CD image"))?;
+                    send(Msg::Progress(format!("CD image: {} files. Applying patch 1.20...", r.files)));
                     setup::patch_120(Path::new(s.patch120.trim()), &dir, |_: &Path| {})?;
-                    send(Msg::Progress("Patch 1.42 wird angewendet...".into()));
+                    send(Msg::Progress("Applying patch 1.42...".into()));
                     let p142 = PathBuf::from(s.patch142.trim());
                     let mut progress = |_: &Path| {};
                     if p142.is_dir() {
@@ -303,14 +303,14 @@ impl App {
                         setup::patch_nsis(&p142, &dir, &mut progress)?;
                     }
                     if installed(&dir) != Installed::Yes {
-                        return Err("Nach Patch 1.42 ist runblack.exe nicht die erwartete Version (8.663.040 Bytes).".to_string());
+                        return Err("After patch 1.42, runblack.exe is not the expected version (8,663,040 bytes).".to_string());
                     }
                 }
                 if let Some(program) = program.filter(|_| play) {
-                    Command::new(&program).arg(&dir).spawn().map_err(|e| format!("{} lässt sich nicht starten: {e}", program.display()))?;
+                    Command::new(&program).arg(&dir).spawn().map_err(|e| format!("Cannot start {}: {e}", program.display()))?;
                     send(Msg::Launched);
                 } else {
-                    send(Msg::Done("Das Spiel ist installiert.".into()));
+                    send(Msg::Done("The game is installed.".into()));
                 }
                 Ok(())
             })();
@@ -350,15 +350,15 @@ impl App {
             let (rect, _) = ui.allocate_exact_size(vec2(118.0, 28.0), egui::Sense::hover());
             ui.painter().text(rect.left_center(), egui::Align2::LEFT_CENTER, label, theme::display(14.0), theme::PARCHMENT);
             let buttons = if folder { 228.0 } else { 120.0 };
-            ui.add(egui::TextEdit::singleline(value).desired_width(ui.available_width() - buttons).hint_text("Nicht gewählt"));
-            theme::mark(ui, ok).on_hover_text(if ok { "Gefunden" } else { "Fehlt" });
-            if theme::button(ui, "Wählen").clicked()
+            ui.add(egui::TextEdit::singleline(value).desired_width(ui.available_width() - buttons).hint_text("Not chosen"));
+            theme::mark(ui, ok).on_hover_text(if ok { "Found" } else { "Missing" });
+            if theme::button(ui, "Browse").clicked()
                 && let Some(p) = rfd::FileDialog::new().add_filter(filter.0, filter.1).pick_file()
             {
                 *value = p.display().to_string();
             }
             if folder
-                && theme::button(ui, "Ordner").clicked()
+                && theme::button(ui, "Folder").clicked()
                 && let Some(p) = rfd::FileDialog::new().pick_folder()
             {
                 *value = p.display().to_string();
@@ -369,26 +369,26 @@ impl App {
     fn game_tab(&mut self, ui: &mut egui::Ui) {
         theme::section(ui, "Installation");
         let (text, colour) = match self.state {
-            Installed::Yes => (format!("Installiert in {}", self.dir.display()), theme::GOOD),
-            Installed::Unpatched => (format!("In {} ohne Patch 1.42: neu installieren.", self.dir.display()), theme::ERROR),
-            Installed::No => (format!("Noch nicht installiert. Ziel: {}", self.dir.display()), theme::DIM),
+            Installed::Yes => (format!("Installed in {}", self.dir.display()), theme::GOOD),
+            Installed::Unpatched => (format!("In {} without patch 1.42: install it again.", self.dir.display()), theme::ERROR),
+            Installed::No => (format!("Not installed yet. Target: {}", self.dir.display()), theme::DIM),
         };
         ui.label(RichText::new(text).color(colour).size(13.5));
         ui.add_space(4.0);
-        theme::note(ui, "Das Image deiner eigenen Black & White-CD (.cue mit seiner .bin, oder .bin / .iso). Es wird nie verändert.");
-        Self::file_row(ui, "CD-Image", &mut self.settings.image, ("CD-Image", &["cue", "bin", "iso", "img"]), false);
+        theme::note(ui, "An image of your own Black & White CD (.cue with its .bin, or .bin / .iso). It is never changed.");
+        Self::file_row(ui, "CD image", &mut self.settings.image, ("CD image", &["cue", "bin", "iso", "img"]), false);
         ui.add_space(6.0);
-        theme::note(ui, "Die Patches sind frei erhältlich. Zuerst der offizielle 1.20, dann der inoffizielle 1.42 (Handsome Matt): nur dessen runblack.exe läuft ohne SafeDisc. 1.30 wird nicht gebraucht.");
+        theme::note(ui, "The patches are free to download. First the official 1.20, then the unofficial 1.42 (Handsome Matt): only its runblack.exe runs without SafeDisc. 1.30 is not needed.");
         Self::file_row(ui, "Patch 1.20", &mut self.settings.patch120, ("Patch 1.20", &["exe"]), false);
         Self::file_row(ui, "Patch 1.42", &mut self.settings.patch142, ("Patch 1.42", &["exe"]), true);
         let mut link_error = None;
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Bezugsquellen:").color(theme::DIM).size(13.5));
+            ui.label(RichText::new("Downloads:").color(theme::DIM).size(13.5));
             for (text, url) in [("Patch 1.20 (bwgame.net)", LINK_120), ("Patch 1.42 (bwgame.net)", LINK_142)] {
                 if theme::link(ui, text).on_hover_text(url).clicked()
                     && let Err(e) = open(url)
                 {
-                    link_error = Some(format!("{url} lässt sich nicht öffnen: {e}"));
+                    link_error = Some(format!("Cannot open {url}: {e}"));
                 }
             }
         });
@@ -399,17 +399,17 @@ impl App {
         let mut install = false;
         let mut folder = false;
         ui.horizontal(|ui| {
-            let text = if self.state == Installed::No { "Installieren" } else { "Neu installieren" };
+            let text = if self.state == Installed::No { "Install" } else { "Install again" };
             install = theme::button(ui, text).clicked();
-            folder = theme::button(ui, "Spielordner öffnen").clicked();
+            folder = theme::button(ui, "Open game folder").clicked();
         });
         if self.state != Installed::No {
-            theme::note(ui, "Neu installieren schreibt die Dateien des Spiels neu; Profile und Spielstände bleiben.");
+            theme::note(ui, "Installing again rewrites the game's files; profiles and saved games stay.");
         }
         if folder {
             let dir = if self.dir.is_dir() { self.dir.clone() } else { self.dir.parent().map(Path::to_path_buf).unwrap_or_default() };
             if let Err(e) = open(&dir.display().to_string()) {
-                self.say(format!("{} lässt sich nicht öffnen: {e}", dir.display()), true);
+                self.say(format!("Cannot open {}: {e}", dir.display()), true);
             }
         }
         if install {
@@ -418,37 +418,37 @@ impl App {
     }
 
     fn saves_tab(&mut self, ui: &mut egui::Ui) {
-        theme::section(ui, "Sicherungen");
+        theme::section(ui, "Backups");
         theme::note(
             ui,
             &format!(
-                "Profile, Spielstände, Kreaturen und Einstellungen, abgelegt in „{}“ neben dem Launcher. Schließe vorher das Spiel.",
+                "Profiles, saved games, creatures and settings, kept in \"{}\" next to the launcher. Close the game first.",
                 saves::BACKUP_DIR
             ),
         );
         if self.state == Installed::No {
-            theme::note(ui, "Das Spiel ist noch nicht installiert.");
+            theme::note(ui, "The game is not installed yet.");
             return;
         }
         ui.add_space(4.0);
-        if theme::button(ui, "Jetzt sichern").clicked() {
+        if theme::button(ui, "Back up now").clicked() {
             match saves::backup(&self.dir, &home().join(saves::BACKUP_DIR), &saves::SAVES) {
-                Ok(p) => self.say(format!("Gesichert: {}", p.file_name().unwrap_or_default().to_string_lossy()), false),
-                Err(e) => self.say(format!("Sichern fehlgeschlagen: {e}"), true),
+                Ok(p) => self.say(format!("Backup made: {}", p.file_name().unwrap_or_default().to_string_lossy()), false),
+                Err(e) => self.say(format!("Backup failed: {e}"), true),
             }
             self.refresh_backups();
             self.backup = 0;
         }
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            let shown = self.backups.get(self.backup).map(|n| describe(n)).unwrap_or_else(|| "Noch keine Sicherungen".into());
+            let shown = self.backups.get(self.backup).map(|n| describe(n)).unwrap_or_else(|| "No backups yet".into());
             ComboBox::from_id_salt("backups").selected_text(shown).width(300.0).show_ui(ui, |ui| {
                 for (i, name) in self.backups.iter().enumerate() {
                     ui.selectable_value(&mut self.backup, i, describe(name));
                 }
             });
             ui.add_enabled_ui(!self.backups.is_empty(), |ui| {
-                if theme::button(ui, "Wiederherstellen").clicked() {
+                if theme::button(ui, "Restore").clicked() {
                     self.ask_restore = true;
                 }
             });
@@ -458,8 +458,8 @@ impl App {
     fn restore(&mut self) {
         let Some(name) = self.backups.get(self.backup).cloned() else { return };
         match saves::restore(&home().join(saves::BACKUP_DIR), &name, &self.dir, &saves::SAVES) {
-            Ok(n) => self.say(format!("{n} Einträge wiederhergestellt (die ersetzten wurden vorher gesichert)."), false),
-            Err(e) => self.say(format!("Wiederherstellen fehlgeschlagen: {e}"), true),
+            Ok(n) => self.say(format!("Restored {n} entries (the ones replaced were backed up first)."), false),
+            Err(e) => self.say(format!("Restore failed: {e}"), true),
         }
         self.refresh_backups();
     }
@@ -471,15 +471,15 @@ impl App {
         let mut answer = None;
         let modal = egui::Modal::new(egui::Id::unique("restore")).frame(theme::dialog_frame()).show(ctx, |ui| {
             ui.set_width(420.0);
-            theme::dialog_title(ui, "Bitte bestätigen");
+            theme::dialog_title(ui, "Please confirm");
             ui.add_space(8.0);
-            ui.label("Schließe vorher das Spiel. Diese Sicherung wiederherstellen? Was sie ersetzt, wird vorher gesichert.");
+            ui.label("Close the game first. Restore this backup? What it replaces is backed up before.");
             ui.add_space(14.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if theme::big_button(ui, "Ja", vec2(100.0, 34.0), true).clicked() {
+                if theme::big_button(ui, "Yes", vec2(100.0, 34.0), true).clicked() {
                     answer = Some(true);
                 }
-                if theme::big_button(ui, "Nein", vec2(100.0, 34.0), false).clicked() {
+                if theme::big_button(ui, "No", vec2(100.0, 34.0), false).clicked() {
                     answer = Some(false);
                 }
             });
@@ -510,7 +510,7 @@ fn describe(name: &str) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + i64::from(m <= 2);
-    format!("{d:02}.{m:02}.{y} {:02}:{:02} UTC", rest / 3600, rest / 60 % 60)
+    format!("{y}-{m:02}-{d:02} {:02}:{:02} UTC", rest / 3600, rest / 60 % 60)
 }
 
 impl eframe::App for App {
@@ -521,7 +521,7 @@ impl eframe::App for App {
             if self.busy {
                 // installing: closing waits for it
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                self.say("Bitte warten, bis das fertig ist.", false);
+                self.say("Please wait until this is done.", false);
             } else {
                 self.save_settings();
             }
@@ -529,7 +529,7 @@ impl eframe::App for App {
         let full = ui.max_rect();
         theme::background(ui.painter(), full);
         let inner = full.shrink2(vec2(22.0, 14.0));
-        let titles = ["Spiel", "Spielstände"];
+        let titles = ["Game", "Saves"];
         ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
             ui.add_enabled_ui(!self.busy, |ui| {
                 theme::header(ui, env!("CARGO_PKG_VERSION"));
@@ -561,7 +561,7 @@ impl eframe::App for App {
                     let colour = if self.error { theme::ERROR } else { theme::PARCHMENT };
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.add_enabled_ui(!self.busy, |ui| {
-                            if theme::big_button(ui, "Spielen", vec2(170.0, 42.0), true).clicked() {
+                            if theme::big_button(ui, "Play", vec2(170.0, 42.0), true).clicked() {
                                 self.run(false, true);
                             }
                         });
@@ -591,7 +591,7 @@ mod tests {
 
     #[test]
     fn backups_are_named_by_their_date() {
-        assert_eq!(describe("backup-0"), "01.01.1970 00:00 UTC");
-        assert_eq!(describe("backup-1765640000-2"), "13.12.2025 15:33 UTC");
+        assert_eq!(describe("backup-0"), "1970-01-01 00:00 UTC");
+        assert_eq!(describe("backup-1765640000-2"), "2025-12-13 15:33 UTC");
     }
 }

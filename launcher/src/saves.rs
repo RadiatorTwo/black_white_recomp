@@ -127,7 +127,7 @@ pub fn backup(game: &Path, root: &Path, entries: &[&str]) -> std::io::Result<Pat
     match copied() {
         Ok(0) => {
             let _ = std::fs::remove_dir_all(&dir);
-            Err(err(std::io::ErrorKind::UnexpectedEof, "Es gibt noch keine Spielstände oder Einstellungen."))
+            Err(err(std::io::ErrorKind::UnexpectedEof, "there are no saves or settings to back up"))
         }
         Ok(_) => Ok(dir),
         Err(e) => {
@@ -160,14 +160,14 @@ pub fn list(root: &Path) -> Vec<String> {
 /// many were restored.
 pub fn restore(root: &Path, name: &str, game: &Path, entries: &[&str]) -> std::io::Result<usize> {
     if !valid_name(name) {
-        return Err(err(std::io::ErrorKind::InvalidInput, "kein Name einer Sicherung"));
+        return Err(err(std::io::ErrorKind::InvalidInput, "not a backup's name"));
     }
     let from = root.join(name);
     if !entries.iter().any(|f| from.join(f).exists()) {
-        return Err(err(std::io::ErrorKind::NotFound, "die Sicherung ist leer"));
+        return Err(err(std::io::ErrorKind::NotFound, "the backup holds no files"));
     }
     if !game.is_dir() {
-        return Err(err(std::io::ErrorKind::NotFound, "das Spiel ist nicht installiert"));
+        return Err(err(std::io::ErrorKind::NotFound, "the game is not installed"));
     }
     match backup(game, root, entries) {
         Err(e) if e.kind() != std::io::ErrorKind::UnexpectedEof => return Err(e),
@@ -200,7 +200,7 @@ mod tests {
         let dir = temp("settings");
         assert_eq!(Settings::load(&dir), Settings::default());
         let s = Settings {
-            image: r"C:\Spiele\Black & White (Germany).cue".into(),
+            image: r"C:\Games\Black & White (Germany).cue".into(),
             patch120: "a.exe".into(),
             patch142: r"C:\Patch1.42".into(),
         };
