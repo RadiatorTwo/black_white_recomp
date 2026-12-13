@@ -12,8 +12,12 @@ const MMIOERR_CHUNKNOTFOUND: u32 = 265;
 
 const BUF_SIZE: u32 = 0x1_0000;
 
+/// What an mmio handle reads: a file, or a copy of a guest buffer (`FOURCC_MEM`).
+trait Source: Read + Seek + Send {}
+impl<T: Read + Seek + Send> Source for T {}
+
 struct File {
-    f: std::fs::File,
+    f: Box<dyn Source>,
     /// the guest buffer of mmioGetInfo, and the file position its first byte came from
     buf: u32,
     buf_at: u64,
@@ -29,18 +33,37 @@ fn fourcc(s: &[u8; 4]) -> u32 {
     u32::from_le_bytes(*s)
 }
 
-/// mmioOpenA(name, info, flags): reading only.
+/// mmioOpenA(name, info, flags): reading only; without a name, a memory file
+/// (MMIOINFO.fccIOProc 'MEM ', its pchBuffer and cchBuffer: LHaudiodllR's sounds).
 fn mmio_open(c: &mut Cpu) -> u32 {
-    let (name, flags) = (cstr(arg(c, 0)), arg(c, 2));
-    if flags & 3 != 0 {
-        log!("warn: mmioOpenA({name}) for writing not supported");
-        return 0;
-    }
-    let Ok(f) = std::fs::File::open(host_path(&name)) else {
-        if super::trace_api() {
-            log!("mmioOpenA {name}: not found");
+    let (name_p, info, flags) = (arg(c, 0), arg(c, 1), arg(c, 2));
+    let m = mem();
+    let f: Box<dyn Source> = if name_p == 0 {
+        if info == 0 || m.rd32(info + 4) != fourcc(b"MEM ") || m.rd32(info + PCH_BUFFER) == 0 {
+            log!("warn: mmioOpenA without a name and without a memory buffer");
+            return 0;
         }
-        return 0;
+        if flags & 3 != 0 {
+            log!("warn: mmioOpenA of memory for writing not supported");
+            return 0;
+        }
+        let (p, n) = (m.rd32(info + PCH_BUFFER), m.rd32(info + CCH_BUFFER));
+        Box::new(std::io::Cursor::new(m.slice(p, n as usize).to_vec()))
+    } else {
+        let name = cstr(name_p);
+        if flags & 3 != 0 {
+            log!("warn: mmioOpenA({name}) for writing not supported");
+            return 0;
+        }
+        match std::fs::File::open(host_path(&name)) {
+            Ok(f) => Box::new(f),
+            Err(_) => {
+                if super::trace_api() {
+                    log!("mmioOpenA {name}: not found");
+                }
+                return 0;
+            }
+        }
     };
     let mut t = files();
     let h = t.keys().next_back().map_or(0x4d00, |k| k + 4);
@@ -60,7 +83,7 @@ fn mmio_close(c: &mut Cpu) -> u32 {
     }
 }
 
-fn read_into(f: &mut std::fs::File, dst: &mut [u8]) -> usize {
+fn read_into(f: &mut dyn Source, dst: &mut [u8]) -> usize {
     let mut got = 0;
     while got < dst.len() {
         match f.read(&mut dst[got..]) {
@@ -91,7 +114,7 @@ fn mmio_seek(c: &mut Cpu) -> u32 {
 }
 
 /// MMCKINFO: ckid, cksize, fccType, dwDataOffset, dwFlags
-fn read_chunk_header(f: &mut std::fs::File) -> Option<(u32, u32, u64)> {
+fn read_chunk_header(f: &mut dyn Source) -> Option<(u32, u32, u64)> {
     let mut h = [0u8; 8];
     (read_into(f, &mut h) == 8).then_some(())?;
     let pos = f.stream_position().ok()?;

@@ -158,7 +158,9 @@ Sound (2026-12-13): LHaudiodllR makes its DirectSound with CoCreateInstance(CLSI
 (`misc.rs`), then asks the primary buffer for IDirectSound3DListener and its sounds for
 IDirectSound3DBuffer: both in `dsound.rs` (distance rolloff and left/right from the listener's
 frame; velocity, Doppler and cones kept but not heard; DS3D_DEFERRED applied at once). EAX's
-IKsPropertySet is refused (quietly). waveOut is one device playing into the mixer's stream
+IKsPropertySet is refused (quietly). LHaudiodllR reads its sounds with mmio from memory
+(mmioOpenA without a name, MMIOINFO `MEM `: `winmm.rs` copies the buffer). Confirmed by ear
+2026-12-13. waveOut is one device playing into the mixer's stream
 (`waveout.rs`, from recomp_kit, PCM only); binkw32 plays through DirectSound in practice.
 waveIn has no device (wearasr, the speech input, finds no microphone). `BW_TRACE_FILES=1` logs every file opened. `BW_COUNT=<file>` showed
 which game functions ran (useful to check a parser's callbacks). `IDirectDrawSurface7::QueryInterface(IID_IDirect3DTexture2)` is asked for

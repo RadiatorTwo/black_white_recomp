@@ -44,8 +44,8 @@ registry values changed for the failed 1.20-installer attempt are restored (HKCU
 ## Next
 
 1. Keep running the game from the name login on.
-2. Audio: check by ear that the game's sounds and the videos' sound play and sit right in 3D
-   (DirectSound 3D in `dsound.rs` is new and only checked for not crashing).
+2. Audio plays (confirmed by ear 2026-12-13); check later in the game world that sounds sit
+   right in 3D (`dsound.rs`: rolloff and left/right only, no Doppler, no EAX).
 3. Settings the patch 1.42 Setup.exe writes (resolution, windowed mode).
 
 ## Later
