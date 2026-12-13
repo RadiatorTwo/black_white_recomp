@@ -87,8 +87,9 @@ game's DLLs IFC22, LHLogR, LHaudiodllR, LHMultiplayerR, LHDialogLib, wearasr, bi
   functions with unsupported instructions.
 - `src/platform/` (from rustschweine, 2026-11-04) and `src/main.rs`: see below.
 - Start window (2026-12-13, `src/splash.rs`, from recomp_kit's win32 crate, Windows only): a
-  release build has no console (`windows_subsystem`); a small Win32 window shows "Loading",
-  "Compiling", "Starting" until the game's window opens (`window.rs` `create` closes it), or
+  release build has no console (`windows_subsystem`); a small Win32 window shows what happens
+  with a bar (finding, lifting and compiling with counts from `jit::on_progress`, every 256
+  functions; weights in `main.rs` `compile_progress`) until the game's window opens (`window.rs` `create` closes it), or
   why it cannot start (missing game folder, a panic before then) with a Close button. Messages
   go to the console it was started from, else to `black_white.log` next to the program.
   `BW_BATCH=1`: no start window.

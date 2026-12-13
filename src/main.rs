@@ -12,7 +12,7 @@
 
 use black_white_recomp::discover::{Code, Program};
 use black_white_recomp::game::Game;
-use black_white_recomp::jit::compile_cached;
+use black_white_recomp::jit::{self, compile_cached};
 use black_white_recomp::smc::Smc;
 use black_white_recomp::splash;
 use std::path::PathBuf;
@@ -76,10 +76,12 @@ fn run() -> u32 {
             std::process::exit(2);
         }
     };
-    splash::status("Compiling the game (the first start takes a while)...");
+    jit::on_progress(compile_progress);
     let t = Instant::now();
+    splash::progress("Finding the game's functions...", 0.0);
     let mut code = Code::new(&game.all);
     let ranges = game.functions(&mut code);
+    splash::progress("Decoding the game's functions...", 0.08);
     let prog = Program::build(&mut code, &ranges);
     let smc = Smc::find(&prog, &mut code);
     let found = t.elapsed().as_millis();
@@ -99,10 +101,23 @@ fn run() -> u32 {
             st.compile_ms
         );
     }
-    splash::status("Starting the game...");
+    splash::progress("Starting the game...", 1.0);
     let code = black_white_recomp::platform::run_game(&game, dir);
     drop(compiled);
     code
+}
+
+/// The start window's bar over the whole start: finding and decoding the functions take about
+/// the first 16 %, lifting the next 22 %, compiling most of the rest (measured on first starts:
+/// about 3.5, 5 and 8 to 19 s).
+fn compile_progress(step: jit::Step, done: usize, total: usize) {
+    let part = done as f32 / total.max(1) as f32;
+    let (text, fill) = match step {
+        jit::Step::Lift => (format!("Translating the game's code... {done} of {total} functions"), 0.16 + 0.22 * part),
+        jit::Step::Compile => (format!("Compiling the game's code... {done} of {total} functions"), 0.38 + 0.59 * part),
+        jit::Step::Link => ("Linking the compiled code...".to_string(), 0.97),
+    };
+    splash::progress(&text, fill);
 }
 
 /// What the compiled code depends on: this program (any change to the recompiler) and the
