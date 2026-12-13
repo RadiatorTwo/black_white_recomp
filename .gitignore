@@ -2,6 +2,10 @@
 /game_files/
 # build output
 /target/
+/launcher/target/
+# the launcher's settings and backups (a development run from the project folder)
+/launcher.cfg
+/backups/
 # CD images, patches and their installed files: never committed
 /*.iso
 /*.bin

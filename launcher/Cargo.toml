@@ -1,0 +1,25 @@
+[package]
+name = "bw-launcher"
+description = "Launcher for Black & White in Rust: installation from the CD image and the patches, backups, Play"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+# its own workspace: egui's dependencies never mix with the game's
+[workspace]
+
+[[bin]]
+name = "bw-launcher"
+path = "src/main.rs"
+
+[dependencies]
+black_white_recomp = { path = ".." }
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+rfd = "0.18"
+
+[profile.release]
+strip = true
+
+# patch 1.20 is applied by RTPatch, recompiled in a child process of the launcher
+[profile.dev.package."*"]
+opt-level = 3

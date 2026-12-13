@@ -2,6 +2,11 @@
 
 ## Done
 
+- 2026-12-13: Launcher (`launcher/`, egui): CD image + patch 1.20 + patch 1.42 chosen or
+  found, links to the patches, installation (tested: from the launcher's own folder, RTPatch
+  in its child process, runblack.exe of 1.42), backups of registry.txt + Profiles, Play. Own
+  look (theme.rs: good/evil light, stone and gold, Cinzel). Open: an icon of its own.
+
 - 2026-12-13: From recomp_kit: MMX lifted (`lift/mmx.rs`, CPUID reports MMX) and waveOut
   into the mixer (`waveout.rs`). Own: 16-bit imul/mul/shld/shrd (QMixer), DirectSound by
   CoCreateInstance, IDirectSound3DListener / IDirectSound3DBuffer. Only the EXE's unreachable

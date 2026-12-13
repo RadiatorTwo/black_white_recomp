@@ -66,6 +66,17 @@ game's DLLs IFC22, LHLogR, LHaudiodllR, LHMultiplayerR, LHDialogLib, wearasr, bi
 - `cargo run --release --example install -- [image] [patch 1.20 exe] [patch 1.42] [out]`
   (defaults: main disc, `black_white_patch_v1_20.exe`, `black_white_patch_v1_42.exe` (or a
   folder of its files), `game_files/BlackWhite`; `-` skips a patch): 986 files from the disc, 23 RTPatch patches, 18 files of 1.42, ~5 s.
+- `launcher/` (2026-12-13; its own workspace, egui 0.38 + rfd, after recomp_kit's launcher but
+  standalone: this project has no `win32` crate): the player chooses the CD image (.cue, whose
+  FILE is read, or .bin/.iso) and the two patches (1.42 also as a folder); found by name next to
+  it, above it and in the current folder; links to the patches on bwgame.net. Installs into
+  `game_files/BlackWhite` next to it (or the current folder's, as the kit's `root`), the same
+  steps as `examples/install`; installed = runblack.exe of 8,663,040 bytes. Its `main` calls
+  `rtpatch::child_if_asked` first (RTPatch runs in a child of the launcher). Play starts
+  `black_white_recomp[.exe]` next to it or in a `target/release` above it, with the game folder.
+  Backups (`backups/`): `registry.txt` and `Profiles/` (saved games, creatures). Look in
+  `theme.rs` (Cinzel, OFL, `assets/`); German texts. `launcher.cfg` next to it.
+  `cargo build --release --manifest-path launcher/Cargo.toml`, `cargo test` there.
 - `src/game.rs`: loads `runblack.exe` and the DLLs (`DLLS`: each at its own base, moved by
   its relocations) as one image; seeds are the entries and the DLLs' exports. `SELFMOD` is
   marked as code (see below).
