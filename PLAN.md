@@ -2,6 +2,16 @@
 
 ## Done
 
+- 2026-12-14: Frame display (F12, menu Show FPS, launcher; REG_DWORD `ShowFps`): frames a
+  second, mean, longest and 99th percentile frame time, a 4 s graph. Frame pace: every Flip
+  waits in `frame_limit::pace` by VSync, Display pace and Max FPS (F10 menu and launcher;
+  default VSync at the display's rate) instead of a fixed 60 Hz. The user confirmed that the
+  game runs at the right speed in the world above 60 fps.
+
+- 2026-12-13: Mouse wheel zooms (DirectInput's mouse z axis); new profiles get the wheel and
+  middle-button bindings (the "mouse has a wheel" flag is set at the mouse's Acquire). Close
+  button and Alt+F4 quit the game.
+
 - 2026-12-13: Modernisation, step 3: texture filter. Menu row "Texture filter" (F10) and the
   launcher's Display tab: Original, Trilinear, Anisotropic 2x-16x (REG_DWORD `TextureFilter`,
   default 16). Every game texture gets mipmaps at upload; where the game filters linearly,
@@ -59,20 +69,28 @@
 - 2026-11-04: Platform layer from rustschweine with general DLL loading; the game runs up
   to its first BeginScene and the audio start (CLAUDE.md, "Platform layer").
 
-## Current state (2026-11-05): name login takes input
+## Current state (2026-12-14): the game is playable in the world
 
-`examples/install` makes the whole game folder: disc -> patch 1.20 (`setup::patch_120`, its
-own patchw32.dll recompiled) -> patch 1.42 (from its installer, `nsis.rs`). The game loads in ~5 s (code cache) and shows the name login, which takes
-mouse and keyboard. The
-registry values changed for the failed 1.20-installer attempt are restored (HKCU GameVersion
-142, GameDir removed); an HKLM GameDir key the user added as admin may remain.
+`examples/install` or the launcher makes the whole game folder: disc -> patch 1.20
+(`setup::patch_120`, its own patchw32.dll recompiled) -> patch 1.42 (from its installer,
+`nsis.rs`). The game loads in ~5 s (code cache), takes mouse (with wheel zoom) and keyboard,
+and runs from the name login through the creature select into the world, with textures,
+shadows and 3D sound. The port's settings (F10 and launcher) cover fullscreen, resolution
+(wide natively), colour depth, anti-aliasing, texture filter, VSync, display pace, Max FPS
+and the frame display. The registry values changed for the failed 1.20-installer attempt are
+restored (HKCU GameVersion 142, GameDir removed); an HKLM GameDir key the user added as admin
+may remain.
 
 ## Next
 
-1. Keep running the game from the name login on.
-2. Audio plays (confirmed by ear 2026-12-13); check later in the game world that sounds sit
-   right in 3D (`dsound.rs`: rolloff and left/right only, no Doppler, no EAX).
-3. Settings the patch 1.42 Setup.exe writes (resolution, windowed mode).
+1. Keep playing further into the game (later lands, saving and loading, miracles, the
+   creature's learning) and fix what breaks.
+2. Check in the world that sounds sit right in 3D (`dsound.rs`: rolloff and left/right only,
+   no Doppler, no EAX).
+3. Resolution without a restart (`BW_HOT_SCREEN=1`): crash in the texture code (0x837df0)
+   after SetMode.
+4. VSync in fullscreen on the 480 Hz main display (DWM timing path): not tested yet.
+5. The detail level (detailidx) as a setting; an icon of the launcher's own.
 
 ## Later
 
