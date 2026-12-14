@@ -115,7 +115,7 @@ fn fullscreen() -> Row {
 }
 
 fn window_size() -> Row {
-    Row { name: "Resolution", note: "Window and game screen (the game takes it at its next start)", kind: Kind::WindowSize }
+    Row { name: "Resolution", note: "Window and game screen, changed at once", kind: Kind::WindowSize }
 }
 
 fn anti_aliasing() -> Row {

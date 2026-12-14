@@ -137,6 +137,12 @@ pub fn pump(wait: Duration) {
         }
         let _ = h.event_loop.pump_app_events(Some(wait), &mut h.app);
         scripted(&mut h.app.input);
+        if let Some((w, hh)) = TEST_SCREEN.lock().unwrap().take() {
+            if let Some(win) = &h.app.window {
+                let _ = win.request_inner_size(winit::dpi::PhysicalSize::new(w, hh));
+            }
+            super::display::request_screen_at(w, hh);
+        }
         h.app.options_input();
         if h.app.options.is_none() {
             return false;
@@ -162,9 +168,14 @@ pub fn pump(wait: Duration) {
 /// PageDown, A-Z, 0-9, Numpad0-9, F1-F12), `close` (the window's close button),
 /// `blur` / `focus` (the window loses or gets the focus), `poke@511fc0=1` (a dword written to
 /// guest memory, hex address and value),
-/// `text@Name` (typed characters, `_` a space).
+/// `text@Name` (typed characters, `_` a space), `screen@w,h` (the game's screen set up again
+/// at that size without a restart).
 /// `BW_INPUT=@file.txt` reads the items from a file (as `BW_RECORD` writes them); `#`
 /// starts a comment to the end of the line.
+/// BW_INPUT's `screen@w,h`, done in `pump`: the window and the game's screen at that size, as
+/// the menu's resolution does, but not saved.
+static TEST_SCREEN: Mutex<Option<(u32, u32)>> = Mutex::new(None);
+
 fn scripted(input: &mut VecDeque<Input>) {
     static SCRIPT: Mutex<Option<VecDeque<(u64, Input)>>> = Mutex::new(None);
     let mut s = SCRIPT.lock().unwrap();
@@ -181,6 +192,7 @@ fn scripted(input: &mut VecDeque<Input>) {
     let now = super::kernel32::start_time().elapsed().as_millis() as u64;
     while script.front().is_some_and(|e| e.0 <= now) {
         match script.pop_front().unwrap().1 {
+            Input::Poke(0, v) => *TEST_SCREEN.lock().unwrap() = Some((v >> 16, v & 0xffff)),
             Input::Poke(a, v) => super::mem().wr32(a, v),
             i => input.push_back(i),
         }
@@ -211,6 +223,9 @@ fn parse_script(text: &str) -> VecDeque<(u64, Input)> {
             if let Some((a, v)) = p.split_once('=').and_then(|(a, v)| Some((hex(a)?, hex(v)?))) {
                 ev.push((t, Input::Poke(a, v)));
             }
+        } else if let Some((w, h)) = what.strip_prefix("screen@").and_then(at) {
+            // the game's screen set up again at this size (as the menu's resolution does)
+            ev.push((t, Input::Poke(0, (w as u32) << 16 | h as u32)));
         } else if let Some((b, xy)) = what.split_once('@') {
             let Some((x, y)) = at(xy) else { continue };
             ev.push((t, Input::Move(x, y)));
@@ -881,12 +896,8 @@ impl App {
                 if let Some((w, h)) = size.filter(|_| win.fullscreen().is_none()) {
                     let _ = win.request_inner_size(winit::dpi::PhysicalSize::new(w, h));
                 }
-                // BW_HOT_SCREEN=1 (experimental): the game's screen too, after its next Flip;
-                // else at its next start. The game draws at the new size then, but crashes in its
-                // texture code soon after (0x837df0): not yet for players
-                if std::env::var_os("BW_HOT_SCREEN").is_some() {
-                    super::display::request_screen();
-                }
+                // the game's screen too, after its next Flip (`display::set_mode`)
+                super::display::request_screen();
             }
         }
     }

@@ -2,6 +2,11 @@
 
 ## Done
 
+- 2026-12-14: Resolution without a restart: the F10 menu's resolution changes the game's
+  screen at once, in menus and in the world. Only the display object's set-up and the 3D
+  engine's screen size are called, not the game's SetMode, whose engine shutdown left
+  materials without textures (CLAUDE.md). Tested with five switches, menus and world.
+
 - 2026-12-14: Frame display (F12, menu Show FPS, launcher; REG_DWORD `ShowFps`): frames a
   second, mean, longest and 99th percentile frame time, a 4 s graph. Frame pace: every Flip
   waits in `frame_limit::pace` by VSync, Display pace and Max FPS (F10 menu and launcher;
@@ -87,10 +92,8 @@ may remain.
    creature's learning) and fix what breaks.
 2. Check in the world that sounds sit right in 3D (`dsound.rs`: rolloff and left/right only,
    no Doppler, no EAX).
-3. Resolution without a restart (`BW_HOT_SCREEN=1`): crash in the texture code (0x837df0)
-   after SetMode.
-4. VSync in fullscreen on the 480 Hz main display (DWM timing path): not tested yet.
-5. The detail level (detailidx) as a setting; an icon of the launcher's own.
+3. VSync in fullscreen on the 480 Hz main display (DWM timing path): not tested yet.
+4. The detail level (detailidx) as a setting; an icon of the launcher's own.
 
 ## Later
 

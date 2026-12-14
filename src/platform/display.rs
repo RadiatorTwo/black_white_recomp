@@ -29,7 +29,14 @@ fn packed() -> u32 {
     if v != u32::MAX {
         return v;
     }
-    let v = advapi32::value("", "RenderSize").and_then(|(_, d)| Some(u32::from_le_bytes(d.get(..4)?.try_into().ok()?))).unwrap_or(0);
+    // BW_WINDOW=<w>x<h> (tests) stands for the chosen size, the game's screen included
+    let test = std::env::var("BW_WINDOW").ok().and_then(|v| {
+        let (w, h) = v.split_once('x')?;
+        Some(w.parse::<u32>().ok()? << 16 | h.parse::<u32>().ok()?)
+    });
+    let v = test
+        .or_else(|| advapi32::value("", "RenderSize").and_then(|(_, d)| Some(u32::from_le_bytes(d.get(..4)?.try_into().ok()?))))
+        .unwrap_or(0);
     CHOSEN.store(v, Ordering::Relaxed);
     v
 }
@@ -71,15 +78,47 @@ static PENDING: AtomicU32 = AtomicU32::new(0);
 /// Ask for the game's screen to be set up again at `game_size` (the menu changed it).
 pub fn request_screen() {
     let (w, h) = game_size();
+    request_screen_at(w, h);
+}
+
+/// Ask for the game's screen at this size (BW_INPUT's `screen@w,h`).
+pub fn request_screen_at(w: u32, h: u32) {
     PENDING.store(w << 16 | h, Ordering::Relaxed);
 }
 
-/// The game's display object (0xe85050) and its SetMode(width, height, depth) (0x7ddc40, a
-/// thiscall): what the game's own command for a new screen mode calls (0x7e8e8a, case 1 of
-/// 0x7e8e20), and its start with ScreenW/H/D (0x64306a). It makes the surfaces and the Direct3D
-/// device again at the new size.
+/// The game's display object (0xe85050), its width and height at +8 (two words).
 const DISPLAY_OBJECT: u32 = 0xe8_5050;
-const SET_MODE: u32 = 0x7d_dc40;
+/// The display object's set-up (thiscall, width, height, depth; 3 is failure): the surfaces
+/// and the Direct3D device made again at the new size.
+const SET_UP: u32 = 0x7d_dcb0;
+/// The 3D engine's screen size (ecx width, edx height): 0xe839e4.., halves, aspect, projection.
+const ENGINE_SIZE: u32 = 0x81_9030;
+
+/// The game's screen at a new size, in the middle of a game.
+///
+/// Not the game's own SetMode (0x7ddc40, called at its start and by its config script's mode
+/// command 0x7e8e20 case 1): around the same set-up it shuts the whole 3D engine down
+/// (0x87fc60: "#CLOSE#", every texture released although 2044 objects and 163 materials still
+/// use them) and starts it again (0x87fc50: "#OPEN#"). That is for a start with nothing loaded:
+/// in a game the materials kept empty textures (read at 0 in 0x837df0); and LH3DTexture's Close
+/// never clears its open flag 0xedd458, so its Open did not even make its staging surfaces
+/// again. Our textures do not depend on the device, so the set-up and the engine's size are
+/// enough: the textures, objects and materials stay as they are.
+fn set_mode(c: &mut crate::rt::Cpu, w: u32, h: u32, depth: u32) -> u32 {
+    let m = super::mem();
+    c.r[crate::rt::ECX] = DISPLAY_OBJECT;
+    let r = super::guest_call(c, SET_UP, &[w, h, depth]);
+    if r == 3 {
+        return r;
+    }
+    m.wr32(DISPLAY_OBJECT + 4, 1);
+    // the size the set-up took (as the engine's start 0x818c60 gets it, from 0x82b46b)
+    let size = m.rd32(DISPLAY_OBJECT + 8);
+    c.r[crate::rt::ECX] = size & 0xffff;
+    c.r[crate::rt::EDX] = size >> 16;
+    super::guest_call(c, ENGINE_SIZE, &[]);
+    r
+}
 
 /// A screen asked for by the menu, set up now (called where the game polls its messages).
 pub fn apply_screen(c: &mut crate::rt::Cpu) {
@@ -90,10 +129,9 @@ pub fn apply_screen(c: &mut crate::rt::Cpu) {
     let (w, h) = (v >> 16, v & 0xffff);
     super::log!("screen: {w}x{h}x{} without a restart", colour_depth());
     let saved = c.r;
-    c.r[crate::rt::ECX] = DISPLAY_OBJECT;
-    let ok = super::guest_call(c, SET_MODE, &[w, h, colour_depth()]);
+    let ok = set_mode(c, w, h, colour_depth());
     c.r = saved;
-    super::log!("screen: SetMode gave {ok:#x}");
+    super::log!("screen: set up gave {ok:#x}");
 }
 
 /// The saved fullscreen choice.

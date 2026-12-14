@@ -253,7 +253,7 @@ shots keep real time). The resolution is the game's own screen: the game reads
 1.42's Setup.exe writes them); `advapi32::open` fills them from `display::game_size` (the
 chosen size, else the window's at start, fullscreen the display's). 1.42 draws 3D, HUD and
 menus at any size, 16:9 included (natively wide, nothing stretched): a change takes effect at
-the next start, the window resizes at once. Colour depth (menu, `display::colour_depth`,
+once, the window's and the game's (below, "Resolution without a restart"). Colour depth (menu, `display::colour_depth`,
 default 32) is the game's ScreenD in the same key (its own default 16): DirectDraw offers 16-
 and 32-bit modes, the screen at 32 bits is X8R8G8B8 (`ddraw::screen_format`). Never read the
 registry while `advapi32::reg()` is locked (`open` reads the settings first): it deadlocks.
@@ -283,13 +283,24 @@ second display, menu: VSync+60 exactly 60, VSync+Display ~100 (the menu's own sp
 2560x1440; the game's hand stays top left). The log names the display: `display: 240.00 Hz`.
 The launcher's Display tab sets the same nine values straight in `registry.txt`
 (`launcher/src/display.rs`, read and written each time).
-Resolution without a restart (experimental, `BW_HOT_SCREEN=1`): the game's display object
-0xe85050 has SetMode(w, h, depth) 0x7ddc40 (thiscall; called at start 0x64306a, and by case 1
-of the config script's command dispatcher 0x7e8e20, with FullScreen 0x7dd0d0 before it). It
-releases the textures (0x87fc60 -> 0x82b570), sets up again (0x7ddcb0) and restores them
-(0x87fc50 -> 0x82b3c0). `display::apply_screen` calls it after a Flip (the game polls no
-messages on its own thread): the next pictures are right at the new size, then the game
-crashes reading 0 in its texture code (0x837df0, after a CloseHandle in 0x7bc860). Open. `Gl::hold` shows a copy of Direct3D's picture
+Resolution without a restart (2026-12-14): the menu's resolution sets the game's screen at
+once, in the menus and in the world (`display::set_mode`, called by `apply_screen` after a
+Flip: the game polls no messages on its own thread). The game's display object 0xe85050 has
+SetMode(w, h, depth) 0x7ddc40 (thiscall; called at start 0x64306a, and by case 1 of the config
+script's command dispatcher 0x7e8e20, with FullScreen 0x7dd0d0 before it), but that one shuts
+the whole 3D engine down (0x87fc60 -> 0x82b570, "#CLOSE#": every texture released, though
+objects and materials still use them) and starts it again (0x87fc50 -> 0x82b3c0, "#OPEN#"):
+meant for the start with nothing loaded. In a game the materials then had empty textures
+(read at 0x14 in 0x837df0); and LH3DTexture's Close (0x837930) never clears its open flag
+0xedd458, so its Open (0x8378c0) said "already open" and did not make its staging surfaces
+(0xedd474..0xedd484) again (read at 0 in 0x837df0). We call only its set-up 0x7ddcb0 (surfaces
+and device again; it releases and reopens its own VRAM pool and D3D itself) and the engine's
+screen size 0x819030 (ecx width, edx height: 0xe839e4.., aspect, projection; without it the
+3D stayed at the old size in the corner). Tested: 1024x768, 800x600 in the main menu, then
+1920x1080, 1024x768, 1600x900 in the world, no crash, pictures full size. Colour depth still
+takes effect at the next start. `BW_INPUT`'s `screen@w,h` does the same as the menu (window
+and screen, not saved); `BW_WINDOW=<w>x<h>` also stands for the chosen size (the game's
+screen) in tests. `Gl::hold` shows a copy of Direct3D's picture
 (the game draws the next one into the same texture at once: the menu showed it black).
 
 Tools: `examples/dis.rs <folder> <addr|all>` (an address inside a function shows that
