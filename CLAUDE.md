@@ -298,7 +298,9 @@ and device again; it releases and reopens its own VRAM pool and D3D itself) and 
 screen size 0x819030 (ecx width, edx height: 0xe839e4.., aspect, projection; without it the
 3D stayed at the old size in the corner). Tested: 1024x768, 800x600 in the main menu, then
 1920x1080, 1024x768, 1600x900 in the world, no crash, pictures full size. Colour depth still
-takes effect at the next start. `BW_INPUT`'s `screen@w,h` does the same as the menu (window
+takes effect at the next start. The menu's Auto (Left past the smallest size) gets its size
+from the window it holds (`display::request_screen(auto)`): asking the window again inside its
+event handling panicked ("RefCell already borrowed", `start_size` even pumps). `BW_INPUT`'s `screen@w,h` does the same as the menu (window
 and screen, not saved); `BW_WINDOW=<w>x<h>` also stands for the chosen size (the game's
 screen) in tests. `Gl::hold` shows a copy of Direct3D's picture
 (the game draws the next one into the same texture at once: the menu showed it black).

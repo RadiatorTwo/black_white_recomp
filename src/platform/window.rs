@@ -896,8 +896,13 @@ impl App {
                 if let Some((w, h)) = size.filter(|_| win.fullscreen().is_none()) {
                     let _ = win.request_inner_size(winit::dpi::PhysicalSize::new(w, h));
                 }
-                // the game's screen too, after its next Flip (`display::set_mode`)
-                super::display::request_screen();
+                // the game's screen too, after its next Flip (`display::set_mode`); Auto is the
+                // window's size, fullscreen the display's (asked here: the host is borrowed)
+                let auto = match (win.fullscreen().is_some(), win.current_monitor()) {
+                    (true, Some(m)) => m.size(),
+                    _ => win.inner_size(),
+                };
+                super::display::request_screen((auto.width, auto.height));
             }
         }
     }

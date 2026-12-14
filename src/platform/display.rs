@@ -67,7 +67,11 @@ pub fn draw_size() -> (u32, u32) {
 /// The game's screen (its ScreenW and ScreenH, read once at its start): the chosen resolution,
 /// else the window's size (fullscreen the display's), even numbers as the game makes them.
 pub fn game_size() -> (u32, u32) {
-    let (w, h) = chosen().unwrap_or_else(|| window::start_size(fullscreen()));
+    screen_size(chosen().unwrap_or_else(|| window::start_size(fullscreen())))
+}
+
+/// A size as the game's screen takes it: at least 640x480, even numbers.
+fn screen_size((w, h): (u32, u32)) -> (u32, u32) {
     (w.max(640) & !1, h.max(480) & !1)
 }
 
@@ -75,9 +79,12 @@ pub fn game_size() -> (u32, u32) {
 /// next Flip or at its next PeekMessageA (`apply_screen`), in its own thread between frames.
 static PENDING: AtomicU32 = AtomicU32::new(0);
 
-/// Ask for the game's screen to be set up again at `game_size` (the menu changed it).
-pub fn request_screen() {
-    let (w, h) = game_size();
+/// Ask for the game's screen to be set up again at the chosen size, or for Auto at `auto` (the
+/// window's size, fullscreen the display's). The menu calls it inside the window's event
+/// handling, so it must not ask the window itself (`game_size` does: "RefCell already
+/// borrowed" when Left went past the smallest size to Auto).
+pub fn request_screen(auto: (u32, u32)) {
+    let (w, h) = screen_size(chosen().unwrap_or(auto));
     request_screen_at(w, h);
 }
 
