@@ -100,6 +100,16 @@ const DISPLAY_OBJECT: u32 = 0xe8_5050;
 const SET_UP: u32 = 0x7d_dcb0;
 /// The 3D engine's screen size (ecx width, edx height): 0xe839e4.., halves, aspect, projection.
 const ENGINE_SIZE: u32 = 0x81_9030;
+/// Buffers per screen row: made for a height (ecx) and freed (what the engine's restore and
+/// release do, 0x82b512, 0x82b5c1).
+const ROW_BUFFERS: u32 = 0x87_92e0;
+const ROW_BUFFERS_FREE: u32 = 0x87_94a0;
+/// The display object's screen rectangle (left, top, right, bottom).
+const SCREEN_RECT: u32 = 0xe8_5098;
+/// The 2D drawing's screen width and height.
+const SCREEN_2D: u32 = 0xef_6530;
+/// The HUD's symbols in the bottom right corner as last made (24 entries of 16 bytes).
+const HUD_LIST: u32 = 0xd4_e940;
 
 /// The game's screen at a new size, in the middle of a game.
 ///
@@ -124,6 +134,24 @@ fn set_mode(c: &mut crate::rt::Cpu, w: u32, h: u32, depth: u32) -> u32 {
     c.r[crate::rt::ECX] = size & 0xffff;
     c.r[crate::rt::EDX] = size >> 16;
     super::guest_call(c, ENGINE_SIZE, &[]);
+    // the screen rectangle the 2D drawer clips to (0x7e41b0), set after SetMode only at the
+    // start (0x64314b): left, top 0, right width - 2, bottom height - 2
+    m.wr32(SCREEN_RECT, 0);
+    m.wr32(SCREEN_RECT + 4, 0);
+    m.wr32(SCREEN_RECT + 8, (size & 0xffff) - 2);
+    m.wr32(SCREEN_RECT + 12, (size >> 16) - 2);
+    // the 2D drawing's screen size (0x842b40, also only at the start, 0x643119)
+    m.wr32(SCREEN_2D, size & 0xffff);
+    m.wr32(SCREEN_2D + 4, size >> 16);
+    // the HUD's symbols in the bottom right corner get their place when they are made
+    // (0x68aed0), and are made again only when their list differs from the last one (0x68aba0,
+    // every frame): they stayed at the old corner
+    m.wr32(HUD_LIST, u32::MAX);
+    // the buffers per screen row (height / 2 entries), made once for the start's height: a
+    // taller screen drew past them (broken villagers' feet)
+    super::guest_call(c, ROW_BUFFERS_FREE, &[]);
+    c.r[crate::rt::ECX] = size >> 16;
+    super::guest_call(c, ROW_BUFFERS, &[]);
     r
 }
 
