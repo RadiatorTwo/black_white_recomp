@@ -36,4 +36,4 @@ fn directx_setup_get_version(c: &mut Cpu) -> u32 {
     1
 }
 
-pub const DSETUP_IMPORTS: &[Import] = &[("#11", 2, directx_setup_get_version)];
+pub const DSETUP_IMPORTS: &[Import] = &[("#11", 2, directx_setup_get_version), ("DirectXSetupGetVersion", 2, directx_setup_get_version)];

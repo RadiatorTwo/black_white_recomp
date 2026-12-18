@@ -106,6 +106,41 @@ fn wsa_event_select(_: &mut Cpu) -> u32 {
     fail(WSAENOTSOCK)
 }
 
+/// The functions' names by number, as CreatureIsle.exe imports them (its import table was made
+/// again when SafeDisc was removed); everything else imports the numbers.
+pub const NAMES: &[(&str, &str)] = &[
+    ("accept", "#1"),
+    ("bind", "#2"),
+    ("closesocket", "#3"),
+    ("connect", "#4"),
+    ("getpeername", "#5"),
+    ("getsockname", "#6"),
+    ("getsockopt", "#7"),
+    ("htonl", "#8"),
+    ("htons", "#9"),
+    ("inet_addr", "#10"),
+    ("inet_ntoa", "#11"),
+    ("ioctlsocket", "#12"),
+    ("listen", "#13"),
+    ("ntohl", "#14"),
+    ("ntohs", "#15"),
+    ("recv", "#16"),
+    ("recvfrom", "#17"),
+    ("select", "#18"),
+    ("send", "#19"),
+    ("sendto", "#20"),
+    ("setsockopt", "#21"),
+    ("shutdown", "#22"),
+    ("socket", "#23"),
+    ("gethostbyaddr", "#51"),
+    ("gethostbyname", "#52"),
+    ("gethostname", "#57"),
+    ("WSAGetLastError", "#111"),
+    ("WSAStartup", "#115"),
+    ("WSACleanup", "#116"),
+    ("__WSAFDIsSet", "#151"),
+];
+
 pub const IMPORTS: &[Import] = &[
     ("#1", 3, not_a_socket),    // accept
     ("#2", 3, not_a_socket),    // bind

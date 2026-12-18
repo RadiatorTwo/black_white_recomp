@@ -1,12 +1,48 @@
 //! The game's programs: runblack.exe (patch 1.42, without SafeDisc) and Lionhead's DLLs it
 //! imports or loads, recompiled together. Most of the DLLs want 0x10000000: each gets its own
 //! megabyte from there (moved by its relocations), binkw32 too; QMixer keeps its base.
+//!
+//! The add-on (Insel der Kreaturen / Creature Isle) is a program of its own in the folder
+//! `CreatureIsle` below the game's: CreatureIsle.exe (unofficial patch 1.24, without SafeDisc)
+//! with its own copies of the DLLs.
 
 use crate::discover::Code;
 use crate::image::Image;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const EXE: &str = "runblack.exe";
+/// The add-on's program and its folder below the game's.
+pub const ISLE_EXE: &str = "CreatureIsle.exe";
+pub const ISLE_DIR: &str = "CreatureIsle";
+
+/// Which of the two programs runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Title {
+    BlackWhite,
+    CreatureIsle,
+}
+
+impl Title {
+    /// The program in `dir`: the add-on's folder has CreatureIsle.exe and no runblack.exe.
+    pub fn of(dir: &Path) -> Title {
+        if dir.join(ISLE_EXE).is_file() && !dir.join(EXE).is_file() { Title::CreatureIsle } else { Title::BlackWhite }
+    }
+
+    pub fn exe(self) -> &'static str {
+        match self {
+            Title::BlackWhite => EXE,
+            Title::CreatureIsle => ISLE_EXE,
+        }
+    }
+
+    /// The main game's folder, for the program in `dir`.
+    pub fn root(self, dir: &Path) -> PathBuf {
+        match self {
+            Title::BlackWhite => dir.to_path_buf(),
+            Title::CreatureIsle => dir.parent().unwrap_or(dir).to_path_buf(),
+        }
+    }
+}
 
 /// The DLLs, each with the base it is loaded at. Not here: LHDialogLib.dll (needs the debug
 /// MFC; `platform::lionhead` does its two functions) and the system DLLs in the game folder.
@@ -23,6 +59,7 @@ pub const DLLS: [(&str, u32); 8] = [
 ];
 
 pub struct Game {
+    pub title: Title,
     pub exe: Image,
     /// in the order of `DLLS`
     pub dlls: Vec<Image>,
@@ -31,9 +68,11 @@ pub struct Game {
 }
 
 impl Game {
-    /// From the game's folder (made by `setup::install`).
+    /// From the game's folder (made by `setup::install`), or the add-on's below it. The add-on
+    /// has no binkw32.dll: that is the main game's.
     pub fn load(dir: &Path) -> std::io::Result<Game> {
-        let mut exe = Image::load(&dir.join(EXE))?;
+        let title = Title::of(dir);
+        let mut exe = Image::load(&dir.join(title.exe()))?;
         // SELFMOD is code in a data section (read/write, not executable): the pixel
         // converters, called from .text (0x7dda5b, 0x7de610), rewriting their own constants
         for s in exe.sections.iter_mut().filter(|s| s.name == "SELFMOD") {
@@ -41,7 +80,8 @@ impl Game {
         }
         let mut dlls = Vec::new();
         for (name, base) in DLLS {
-            let mut dll = Image::load(&dir.join(name))?;
+            let own = dir.join(name);
+            let mut dll = Image::load(&if own.is_file() { own } else { title.root(dir).join(name) })?;
             if dll.base != base {
                 dll.rebase(base);
             }
@@ -49,7 +89,7 @@ impl Game {
         }
         let parts: Vec<&Image> = std::iter::once(&exe).chain(&dlls).collect();
         let all = Image::combine(&parts);
-        Ok(Game { exe, dlls, all })
+        Ok(Game { title, exe, dlls, all })
     }
 
     /// Where finding the functions starts: the entry points and the DLLs' exports.

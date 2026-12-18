@@ -1,8 +1,10 @@
 //! Black & White recompiled: compiles the player's runblack.exe and its DLLs and runs them.
 //!
-//!     black_white_recomp [game folder]
+//!     black_white_recomp [--creature-isle] [game folder]
 //!
 //! Without a path: `game_files/BlackWhite` (made by `examples/install.rs`) in the current folder.
+//! `--creature-isle` runs the add-on, in the folder `CreatureIsle` below the game's (that folder
+//! itself as the game folder does too).
 //!
 //! A release build is a Windows program without a console window: until the game's window
 //! opens, a small window (`splash`) shows what happens; messages go to the console it was
@@ -11,7 +13,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use black_white_recomp::discover::{Code, Program};
-use black_white_recomp::game::Game;
+use black_white_recomp::game::{self, Game};
 use black_white_recomp::jit::{self, compile_cached};
 use black_white_recomp::smc::Smc;
 use black_white_recomp::splash;
@@ -67,7 +69,11 @@ fn main() {
 fn run() -> u32 {
     splash::show();
     splash::status("Loading the game...");
-    let dir = PathBuf::from(std::env::args().nth(1).unwrap_or_else(|| "game_files/BlackWhite".into()));
+    let (flags, paths): (Vec<String>, Vec<String>) = std::env::args().skip(1).partition(|a| a.starts_with("--"));
+    let mut dir = PathBuf::from(paths.into_iter().next().unwrap_or_else(|| "game_files/BlackWhite".into()));
+    if flags.iter().any(|f| f == "--creature-isle") {
+        dir.push(game::ISLE_DIR);
+    }
     let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
     let game = match Game::load(&dir) {
         Ok(g) => g,
@@ -88,7 +94,7 @@ fn run() -> u32 {
     // the machine code is kept in the game folder, for this program and these files
     let cache = dir.join("compiled.bin");
     let key = cache_key(&game);
-    let compiled = compile_cached(&prog, &smc, &mut code, black_white_recomp::platform::HOOKS, key.map(|k| (cache.as_path(), k)));
+    let compiled = compile_cached(&prog, &smc, &mut code, black_white_recomp::platform::hooks(game.title), key.map(|k| (cache.as_path(), k)));
     let st = &compiled.stats;
     if st.cached {
         eprintln!("compiled code of {} functions loaded in {} ms", st.functions, t.elapsed().as_millis());

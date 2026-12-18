@@ -10,15 +10,19 @@ pub const SETTINGS_FILE: &str = "launcher.cfg";
 /// The backups' folder, next to the launcher.
 pub const BACKUP_DIR: &str = "backups";
 /// What a backup holds of the game folder: the registry (the game's settings) and the
-/// players' profiles with their saved games, creatures and pictures.
-pub const SAVES: [&str; 2] = ["registry.txt", "Profiles"];
+/// players' profiles with their saved games and pictures and their creatures' minds, the
+/// add-on's too.
+pub const SAVES: [&str; 5] =
+    ["registry.txt", "Profiles", "Scripts/CreatureMind", "CreatureIsle/Profiles", "CreatureIsle/Scripts/CreatureMind"];
 
-/// The files the player chose: the CD image and the two patches.
+/// The files the player chose: the CD image and the two patches, the add-on's image and patch.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Settings {
     pub image: String,
     pub patch120: String,
     pub patch142: String,
+    pub isle_image: String,
+    pub patch124: String,
 }
 
 impl Settings {
@@ -32,6 +36,8 @@ impl Settings {
                 "image" => r.image = v,
                 "patch120" => r.patch120 = v,
                 "patch142" => r.patch142 = v,
+                "isle_image" => r.isle_image = v,
+                "patch124" => r.patch124 = v,
                 _ => {}
             }
         }
@@ -42,10 +48,12 @@ impl Settings {
         // a value cannot hold a line break
         let clean = |s: &str| s.replace(['\r', '\n'], " ");
         format!(
-            "image={}\npatch120={}\npatch142={}\n",
+            "image={}\npatch120={}\npatch142={}\nisle_image={}\npatch124={}\n",
             clean(&self.image),
             clean(&self.patch120),
-            clean(&self.patch142)
+            clean(&self.patch142),
+            clean(&self.isle_image),
+            clean(&self.patch124)
         )
     }
 
@@ -203,6 +211,8 @@ mod tests {
             image: r"C:\Games\Black & White (Germany).cue".into(),
             patch120: "a.exe".into(),
             patch142: r"C:\Patch1.42".into(),
+            isle_image: "isle.cue".into(),
+            patch124: "b.exe".into(),
         };
         s.save(&dir).unwrap();
         assert_eq!(Settings::load(&dir), s);
@@ -219,10 +229,15 @@ mod tests {
         std::fs::create_dir_all(&save).unwrap();
         std::fs::write(save.join("20.sav"), "old").unwrap();
         std::fs::write(game.join("registry.txt"), "reg").unwrap();
+        let mind = game.join("CreatureIsle").join("Scripts").join("CreatureMind");
+        std::fs::create_dir_all(&mind).unwrap();
+        std::fs::write(mind.join("C1.erc"), "mind").unwrap();
         let first = backup(&game, &backups, &SAVES).unwrap();
         std::fs::write(save.join("20.sav"), "new").unwrap();
         let name = first.file_name().unwrap().to_str().unwrap().to_string();
-        assert_eq!(restore(&backups, &name, &game, &SAVES).unwrap(), 2);
+        std::fs::remove_file(mind.join("C1.erc")).unwrap();
+        assert_eq!(restore(&backups, &name, &game, &SAVES).unwrap(), 3);
+        assert_eq!(std::fs::read_to_string(mind.join("C1.erc")).unwrap(), "mind");
         assert_eq!(std::fs::read_to_string(save.join("20.sav")).unwrap(), "old");
         let all = list(&backups);
         assert_eq!(all.len(), 2);

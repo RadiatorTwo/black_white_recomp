@@ -2,6 +2,19 @@
 
 ## Done
 
+- 2026-12-19: Creature Isle (the add-on) runs, from its opening scenes into the world, with
+  saving and loading: `--creature-isle`, unofficial patch 1.24 (CLAUDE.md, "Creature Isle").
+  Launcher: tab Creature Isle (install) and a button that starts it; backups also hold the
+  creatures' minds. Open there: a long game, fights, the add-on's later quests.
+
+- 2026-12-19: The CDs' folder `Audio` (the music of the world, citadel and scripts) is
+  installed too; it was missing in both games. Games installed before: install again.
+  Microsoft ADPCM sounds (`msacm.rs`, the high mountains), a crash before. Code discovery
+  misses no function any more that an operand or a word of data names.
+
+- 2026-12-19: After a change of resolution the villagers' feet are whole and the HUD's symbols
+  sit in the new corner (`display::set_mode`).
+
 - 2026-12-14: Resolution without a restart: the F10 menu's resolution changes the game's
   screen at once, in menus and in the world. Only the display object's set-up and the 3D
   engine's screen size are called, not the game's SetMode, whose engine shutdown left
@@ -95,7 +108,3 @@ may remain.
 3. VSync in fullscreen on the 480 Hz main display (DWM timing path): not tested yet.
 4. The detail level (detailidx) as a setting; an icon of the launcher's own.
 
-## Later
-
-- Creature Isle: `CreatureIsle.exe` is SafeDisc 2.51; needs an unprotected EXE or our own
-  decryption. Installs to `<TARGETDIR>\CreatureIsle`.

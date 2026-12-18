@@ -4,6 +4,7 @@
 //! then the official patch 1.20 (`patch_120`), then the unofficial v1.42 (without SafeDisc,
 //! needs 1.20 first): its installer's files (`patch_nsis`) or a folder of them (`overlay`).
 
+use crate::game::{ISLE_DIR, ISLE_EXE};
 use crate::iscab::{self, Header, INVALID};
 use crate::iso::{Entry, Iso};
 use std::path::{Path, PathBuf};
@@ -13,6 +14,13 @@ use std::path::{Path, PathBuf};
 pub struct Report {
     pub files: usize,
     pub bytes: u64,
+}
+
+impl Report {
+    fn add(&mut self, r: Report) {
+        self.files += r.files;
+        self.bytes += r.bytes;
+    }
 }
 
 /// `<TARGETDIR>\a\b` + `c\d` + `name` below `out`; None for other destinations (shared
@@ -54,8 +62,40 @@ fn install_groups(
     Ok(report)
 }
 
-/// Unpack the game from the CD image `disc` into `out`.
+/// Unpack the game from the CD image `disc` into `out`, with the music the game plays from the
+/// CD (`cd_audio`).
 pub fn install(disc: &Path, out: &Path, mut progress: impl FnMut(&Path)) -> Result<Report, String> {
+    let mut report = unpack(disc, out, &mut progress)?;
+    report.add(cd_audio(disc, out, &mut progress)?);
+    Ok(report)
+}
+
+/// The CD's folder `Audio` (the music of the world, the citadel, the scripts) into `out`: the
+/// setup leaves it on the CD, where the game plays it from.
+pub fn cd_audio(disc: &Path, out: &Path, progress: &mut impl FnMut(&Path)) -> Result<Report, String> {
+    let mut iso = Iso::open(disc).ok_or_else(|| format!("{}: not a CD image", disc.display()))?;
+    let root = iso.root();
+    let mut report = Report::default();
+    let audio = iso.get(&root, "Audio").ok_or_else(|| format!("{}: no folder Audio", disc.display()))?;
+    let mut todo = vec![(audio, out.join("Audio"))];
+    while let Some((dir, to)) = todo.pop() {
+        for e in iso.list(&dir).map_err(|e| format!("{}: {e}", to.display()))? {
+            let path = to.join(&e.name);
+            if e.dir {
+                todo.push((e, path));
+                continue;
+            }
+            let bytes = iso.read_range(&e, 0, e.size as u64).map_err(|err| format!("{}: {err}", path.display()))?;
+            write(&path, &bytes)?;
+            progress(&path);
+            report.add(Report { files: 1, bytes: bytes.len() as u64 });
+        }
+    }
+    Ok(report)
+}
+
+/// The files of the CD image's InstallShield setup, into `out`.
+fn unpack(disc: &Path, out: &Path, mut progress: impl FnMut(&Path)) -> Result<Report, String> {
     let mut iso = Iso::open(disc).ok_or_else(|| format!("{}: not a CD image", disc.display()))?;
     let root = iso.root();
     let whole = |iso: &mut Iso, name: &str| -> Result<Vec<u8>, String> {
@@ -129,6 +169,40 @@ pub fn patch_120(exe: &Path, out: &Path, mut progress: impl FnMut(&Path)) -> Res
         return Err(format!("RTPatch failed:\n{text}{}", String::from_utf8_lossy(&run.stderr)));
     }
     Ok(text)
+}
+
+/// Install the add-on (Insel der Kreaturen / Creature Isle) into the main game's folder `out`:
+/// the files of its CD image `disc` go to `CreatureIsle` below it (its setup's own folder; none
+/// of the main game's files are touched), then the files of the unofficial patch 1.24
+/// (`BWCIFanPatchInstaller.exe`) over them: its CreatureIsle.exe has no SafeDisc. The patches
+/// 1.20 and 1.42 are the main game's only.
+pub fn install_isle(disc: &Path, patch: &Path, out: &Path, progress: &mut impl FnMut(&Path)) -> Result<Report, String> {
+    // looked at first: a wrong file must not leave half an installation
+    let bytes = std::fs::read(patch).map_err(|e| format!("{}: {e}", patch.display()))?;
+    let files = crate::nsis::files(&bytes).map_err(|e| format!("{}: {e}", patch.display()))?;
+    if !files.iter().any(|(n, _)| n.eq_ignore_ascii_case(ISLE_EXE)) {
+        return Err(format!("{}: not the Creature Isle patch 1.24 (no {ISLE_EXE} in it)", patch.display()));
+    }
+    if !groups(disc)?.iter().any(|d| d.to_ascii_lowercase().starts_with("<targetdir>\\creatureisle")) {
+        return Err(format!("{}: not the Creature Isle CD", disc.display()));
+    }
+    let mut report = unpack(disc, out, &mut *progress)?;
+    report.add(cd_audio(disc, &out.join(ISLE_DIR), progress)?);
+    report.add(patch_nsis(patch, &out.join(ISLE_DIR), progress)?);
+    // the setup's script makes this empty folder: the add-on keeps its creatures there, and
+    // crashes when it cannot write them
+    let minds = out.join(ISLE_DIR).join("Scripts").join("CreatureMind");
+    std::fs::create_dir_all(&minds).map_err(|e| format!("{}: {e}", minds.display()))?;
+    Ok(report)
+}
+
+/// The folders the file groups of a CD image's setup go to.
+fn groups(disc: &Path) -> Result<Vec<String>, String> {
+    let mut iso = Iso::open(disc).ok_or_else(|| format!("{}: no CD image", disc.display()))?;
+    let root = iso.root();
+    let (_, e) = iso.find(&root, "DATA1.HDR", 2).ok_or("DATA1.HDR not on the disc")?;
+    let header = iso.read_range(&e, 0, e.size as u64).map_err(|err| format!("DATA1.HDR: {err}"))?;
+    Ok(Header::parse(&header)?.groups.into_iter().map(|g| g.dest).collect())
 }
 
 /// Make every file below `dir` writable (RTPatch leaves the patched ones read-only).

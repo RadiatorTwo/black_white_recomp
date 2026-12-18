@@ -137,9 +137,12 @@ impl Func {
     /// entries just before the table count too. Also the table's bytes (start, end).
     fn table(&self, code: &Code, at: u32, back: u32) -> (Vec<u32>, (u32, u32)) {
         let mut out = Vec::new();
+        // not the padding beside a table, `lea ecx,[ecx+0]` (8D 49 00): with the byte before it
+        // that reads 0x498Dxx, inside a function of the add-on's (0x498ca0), which was lost
+        let padding = |t: u32| t >> 8 == 0x49_8d && at.abs_diff(t) > 0x4000;
         for k in 1..=back {
             let t = code.img.u32(at - 4 * k);
-            if !self.inside(t) || self.ins.contains(&(at - 4 * k)) {
+            if !self.inside(t) || padding(t) || self.ins.contains(&(at - 4 * k)) {
                 break;
             }
             out.push(t);
@@ -153,7 +156,7 @@ impl Func {
             if fwd.len() > 512 || (!fwd.is_empty() && self.ins.contains(&slot)) {
                 break;
             }
-            if !code.img.is_code(t) {
+            if !code.img.is_code(t) || padding(t) {
                 if !fwd.is_empty() {
                     break; // an unused leading slot may hold anything
                 }
@@ -279,6 +282,7 @@ pub fn find_functions(code: &mut Code, seeds: &[(u32, String)]) -> Vec<(u32, u32
     let local: HashSet<u32> = words_at.iter().filter(|w| module(w.0) == module(w.1)).map(|w| w.1).collect();
     let cross: HashSet<u32> = words_at.iter().filter(|w| module(w.0) != module(w.1) && !local.contains(&w.1)).map(|w| w.1).collect();
     let mut tried = HashSet::new();
+    let none = Default::default();
     loop {
         let operands = seen.0.iter().filter_map(|&a| {
             let i = code.at(a).unwrap();
@@ -286,10 +290,15 @@ pub fn find_functions(code: &mut Code, seeds: &[(u32, String)]) -> Vec<(u32, u32
         });
         let operands: Vec<u32> = operands.collect();
         let mut wanted: Vec<u32> =
-            data.iter().copied().filter(|t| !cross.contains(t)).chain(operands.iter().copied()).filter(|&t| img.is_code(t) && tried.insert(t)).collect();
+            data.iter().copied().filter(|t| !cross.contains(t) && at_start(img, *t)).chain(operands.iter().copied()).filter(|&t| img.is_code(t) && tried.insert(t)).collect();
         // then the words of one module pointing into another, with the code around them known
         if wanted.is_empty() {
-            wanted = cross.iter().copied().filter(|&t| img.is_code(t) && tried.insert(t)).collect();
+            wanted = cross.iter().copied().filter(|&t| at_start(img, t) && img.is_code(t) && tried.insert(t)).collect();
+        }
+        // then those where no function seems to start: mostly numbers and text (the string
+        // "exp" is 0x707865, inside the add-on's 0x707820, which only an operand names)
+        if wanted.is_empty() {
+            wanted = data.iter().copied().filter(|&t| img.is_code(t) && tried.insert(t)).collect();
         }
         if wanted.is_empty() {
             let covered = |a: u32| (a..a + 4).any(|b| seen.0.contains(&b) || seen.1.contains(&b));
@@ -314,10 +323,13 @@ pub fn find_functions(code: &mut Code, seeds: &[(u32, String)]) -> Vec<(u32, u32
             // the code just found, and data pointing at its third instruction)
             let mut next = vec![(t, cross.contains(&t))];
             while let Some((t, other)) = next.pop() {
-                if !seen.0.contains(&t)
-                    && !seen.1.contains(&t)
+                // named and surely a start: taken even where other code claims its bytes. One
+                // entry too many does no harm, a missing one ends the game (0x6eff50, a script
+                // function; 0x710050 in the add-on)
+                let sure = !other && surely_start(img, t);
+                if (sure || !seen.0.contains(&t) && !seen.1.contains(&t))
                     && !matches!(img.byte(t), 0x00 | 0x90 | 0xCC)
-                    && plausible(code, t, &seen)
+                    && plausible(code, t, if sure { &none } else { &seen })
                     && (!other || in_step(code, t, &seen))
                     && entries.insert(t)
                 {
@@ -365,6 +377,18 @@ fn plausible(code: &mut Code, t: u32, seen: &(HashSet<u32>, HashSet<u32>)) -> bo
             || !matches!(i.segment_prefix(), Register::None | Register::FS);
         !odd && !(a..a + i.len() as u32).any(|b| seen.0.contains(&b) && b != a || seen.1.contains(&b))
     }) && !f.ins.is_empty()
+}
+
+/// Whether a function starts at `t` if anything names it: aligned, and nothing runs into it.
+fn surely_start(img: &Image, t: u32) -> bool {
+    t % 16 == 0 && img.is_code(t - 1) && matches!(img.byte(t - 1), 0x90 | 0xCC | 0xC3)
+}
+
+/// Whether a function may start at `t`, by what is before it: the compiler aligns functions to
+/// 16 bytes; otherwise padding (nop, int3) or a `ret` comes first.
+fn at_start(img: &Image, t: u32) -> bool {
+    t % 16 == 0
+        || img.is_code(t) && img.is_code(t - 3) && (matches!(img.byte(t - 1), 0x90 | 0xCC | 0xC3) || img.byte(t - 3) == 0xC2 && img.byte(t - 1) == 0)
 }
 
 /// The module an address belongs to: the EXE below 0x10000000, else the megabyte each DLL is

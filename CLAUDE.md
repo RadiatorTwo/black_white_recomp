@@ -7,8 +7,8 @@ Hand-over for future sessions. What is done and what is open: **PLAN.md** (keep 
 A native port of Black & White (Lionhead 2001, German PC version) in Rust, built like the
 user's earlier ports `C:\!Code2\future_rust_cop` and `C:\!Code2\rustschweine`: the game's own
 x86 code is recompiled with Cranelift when the game starts, and the Windows/DirectX functions
-it calls are implemented in Rust. First the main game; the add-on (Insel der Kreaturen /
-Creature Isle) later.
+it calls are implemented in Rust. The main game and the add-on (Insel der Kreaturen /
+Creature Isle, below).
 
 Only code is ever shared; players supply their own game files. **Never commit anything
 derived from the EXE or DLLs** (translated code, extracted data). `game_files/`, the CD
@@ -30,6 +30,9 @@ In the project root (user's copies):
 - `black_white_patch_v1_42.exe`: unofficial patch (Handsome Matt, bwfiles.com, 2019), an NSIS
   3.04 installer of 18 files (`src/nsis.rs` reads them; the user's own install of it is in
   `Patch1.42/`, identical). Its `runblack.exe` has no SafeDisc.
+
+- `BWCIFanPatchInstaller.exe`: unofficial patch 1.24 for the add-on (bwgame.net, NSIS): its
+  `CreatureIsle.exe` (9,165,824 bytes) has no SafeDisc. 1.20 and 1.42 are the main game's only.
 
 Both discs hold InstallShield 6 cabinets (`DATA1.HDR`, `DATA1.CAB`, `DATA2.CAB`), not loose
 files. The retail `runblack.exe` (SafeDisc 2.10.030) and `CreatureIsle.exe` (SafeDisc 2.51.020)
@@ -134,6 +137,28 @@ one of them ever runs, it shows as a call to an unknown address (0xfc1b37 is no 
 Discovery still decodes some of the dead code from its "code address in data" rule, hence the
 warnings for fields 0xfc1776 and 0xfc1bcf (harmless).
 
+## Creature Isle (2026-12-19)
+
+`black_white_recomp --creature-isle [game folder]` (or the folder `CreatureIsle` itself). A
+program of its own, the same source compiled again, with its own copies of the DLLs (binkw32 is
+the main game's), installed by `setup::install_isle` (`examples/install -- --creature-isle`)
+into `CreatureIsle` below the main game's folder, which it needs.
+- `game::Title` tells which one runs (`platform::title`); `platform::exe_dir` is the program's
+  folder and current folder, `game_dir` stays the main game's root (registry.txt is shared; the
+  add-on's profiles are its own, `ProfilesCI`, copied from the main game's).
+- Addresses inside the EXE that we use: `platform/fixed.rs`, one table a program. The add-on's
+  were found by code shape (bytes compared, addresses left out; each match unique). A new fixed
+  address always needs both.
+- It finds the main game's files by code put before CreateFileA and GetFileAttributesA in the
+  import tables of the EXE, LHaudiodllR and ScriptLibraryR (0x8cd0d0, 0x1011f5b0, 0x10622220):
+  a name missing in its own folder is tried as `..\name`. That code returns with `jmp edx`, so
+  `platform::hooks` leaves it out and `kernel32::in_main_game` does the same.
+- It starts only with the main game's uninstall entry (value LogFile, `advapi32.rs`),
+  `..\runblack.exe` and `..\Data\AllMeshes.g3d`; its setup makes the empty folder
+  `Scripts\CreatureMind`, without which it crashes when it saves the creature.
+- Its EXE (SafeDisc removed by dumping) has every section marked as data (`image.rs` takes the
+  entry's section as code) and imports WSOCK32 and DSETUP by name (`winsock::NAMES`).
+
 ## Platform layer (`src/platform/`)
 
 Taken from rustschweine (not future_rust_cop: Black & White uses DirectDraw 7 + Direct3D 7
@@ -183,6 +208,14 @@ Test path (2026-12-13): `BW_INPUT="12000:text@Test 14000:Enter 30000:Enter 34000
 window and BW_SHOT pictures 1280x960). Scripted keys also send the WM_CHAR a real key brings:
 the name entry takes Enter only as WM_CHAR 13. Saving the snapshot needs GetDateFormatW.
 "Start the game normally" (OK only) plays the intro scene of the world.
+
+- Discovery fixes (2026-12-19, found with the add-on): (1) words where no function can start
+  (`at_start`: aligned to 16, after padding or a ret) come last: the string "exp" is 0x707865.
+  (2) `lea ecx,[ecx+0]` (8D 49 00), padding beside jump tables, reads as the entry 0x498Dxx.
+  (3) An aligned address after padding that an operand or data names is always an entry, even in
+  bytes other code claims (`surely_start`): one too many does no harm, a missing one ends the
+  game. The main game missed 8 such functions too (0x6eff50, a script function). 34,037
+  functions, the add-on 34,223.
 
 Textures (2026-12-13): the game makes its compressed textures as FOURCC surfaces (DXT1, DXT3;
 0x87f6d0), copies the blocks into them (as many bytes as Lock's linear size says) and blits
@@ -236,10 +269,12 @@ A memory file's mmio buffer is the guest's memory itself (as in Windows):
 QMixer reads a sound's samples straight through MMIOINFO.pchNext for the whole data chunk;
 with a 64 KB copy everything after it was heap bytes (loud hiss in the world, 2026-12-13).
 The sounds are PCM WAVs inside the `.sad` banks; InGame.sad's music is MPEG Layer II (tag
-0x50), decoded by LHaudiodllR itself (0x10110910), not by ACM. Sound tools: `BW_DS_LOG=1`
+0x50), decoded by LHaudiodllR itself (0x10110910), not by ACM; 59 sounds of the high mountains
+(`SFX\Atmos\high.sad`) are Microsoft ADPCM, decoded by `msacm.rs`. The music (`Audio\Music`)
+lies loose on the CD, where the setup leaves it: `setup::cd_audio` installs it. Sound tools: `BW_DS_LOG=1`
 (buffers, locks with cursors, memory files, clipping every 5 s), `BW_DS_RAW=<file>` (the mix
 as 32-bit float stereo at the device rate), `BW_MMIO_DUMP=<folder>` (memory files as .wav),
-`BW_NO_MMX=1` (CPUID without MMX). waveIn has no device (wearasr, the speech input, finds no microphone). `BW_TRACE_FILES=1` logs every file opened. `BW_COUNT=<file>` showed
+`BW_NO_MMX=1` (CPUID without MMX). waveIn has no device (wearasr, the speech input, finds no microphone). `BW_TRACE_FILES=1` logs every file opened and every one looked for in vain. `BW_COUNT=<file>` showed
 which game functions ran (useful to check a parser's callbacks). `IDirectDrawSurface7::QueryInterface(IID_IDirect3DTexture2)` is asked for
 every texture and refused (warnings), apparently without harm.
 
@@ -296,7 +331,9 @@ meant for the start with nothing loaded. In a game the materials then had empty 
 (0xedd474..0xedd484) again (read at 0 in 0x837df0). We call only its set-up 0x7ddcb0 (surfaces
 and device again; it releases and reopens its own VRAM pool and D3D itself) and the engine's
 screen size 0x819030 (ecx width, edx height: 0xe839e4.., aspect, projection; without it the
-3D stayed at the old size in the corner). Tested: 1024x768, 800x600 in the main menu, then
+3D stayed at the old size in the corner). Then, set by the game only at its start: the 2D
+screen size and clip rectangle, the buffers per screen row (0x8792e0; broken villagers' feet
+without), and the HUD's list as last made (0xd4e940) is spoilt so its symbols are made again. Tested: 1024x768, 800x600 in the main menu, then
 1920x1080, 1024x768, 1600x900 in the world, no crash, pictures full size. Colour depth still
 takes effect at the next start. The menu's Auto (Left past the smallest size) gets its size
 from the window it holds (`display::request_screen(auto)`): asking the window again inside its

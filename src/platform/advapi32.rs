@@ -23,6 +23,11 @@ const REG_DWORD: u32 = 4;
 /// their settings below it (LHLogR's `LHRegistrySetCurrentKey` chooses HKLM or HKCU).
 pub const BW_KEY: &str = "HKEY_LOCAL_MACHINE\\Software\\Lionhead Studios Ltd\\Black & White";
 
+/// The main game's uninstall entry, which its InstallShield setup leaves: the add-on starts only
+/// if its value LogFile is there, whatever it says in up to 32 bytes (0x658110 in
+/// CreatureIsle.exe; runblack.exe and AllMeshes.g3d in `..` must be there too).
+const UNINSTALL_KEY: &str = "HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{E51B4CD9-A0A6-4324-B26A-31B3F2DE26CE}";
+
 struct Registry {
     loaded: bool,
     /// key path (as written first) -> value name -> (type, data); looked up case-insensitively
@@ -56,6 +61,7 @@ impl Registry {
         // `host_path`)
         let dir = format!("{}\0", super::INSTALL_DIR).into_bytes();
         self.key_mut(BW_KEY).insert("GameDir".into(), (REG_SZ, dir));
+        self.key_mut(UNINSTALL_KEY).insert("LogFile".into(), (REG_SZ, b"Black & White\0".to_vec()));
         if let Ok(text) = std::fs::read_to_string(game_dir().join("registry.txt")) {
             let mut cur = None;
             for line in text.lines().map(str::trim) {

@@ -88,7 +88,7 @@ fn get_version(_: &mut Cpu) -> u32 {
 
 fn get_command_line(_: &mut Cpu) -> u32 {
     static P: OnceLock<u32> = OnceLock::new();
-    *P.get_or_init(|| new_cstr(EXE_PATH))
+    *P.get_or_init(|| new_cstr(&exe_path()))
 }
 
 fn get_startup_info(c: &mut Cpu) -> u32 {
@@ -110,14 +110,16 @@ fn get_module_handle(c: &mut Cpu) -> u32 {
     super::system_module(&name).unwrap_or(0)
 }
 
-/// The installed game (see `host_path`).
-pub const EXE_PATH: &str = "C:\\Black & White\\runblack.exe";
+/// The running program as the game sees it (see `host_path`).
+pub fn exe_path() -> String {
+    format!("{}\\{}", super::exe_dir(), super::title().exe())
+}
 
 fn get_module_file_name(c: &mut Cpu) -> u32 {
     let (module, buf, n) = (arg(c, 0), arg(c, 1), arg(c, 2));
     match super::module_at(module) {
         Some(m) => put_cstr(buf, &m.guest_path(), n),
-        None => put_cstr(buf, EXE_PATH, n),
+        None => put_cstr(buf, &exe_path(), n),
     }
 }
 
@@ -816,8 +818,24 @@ fn trace_files() -> bool {
     *T.get_or_init(|| std::env::var_os("BW_TRACE_FILES").is_some()) || super::trace_api()
 }
 
+/// The add-on finds the main game's files (textures, fonts, citadel, ...) through code it puts
+/// before its CreateFileA and GetFileAttributesA (0x8cd0d0, which we do not run,
+/// `platform::hooks`): a file not in its own folder is looked for as `..\name`. That name, where
+/// this applies.
+fn in_main_game(name: &str) -> Option<String> {
+    let relative = !name.starts_with(['\\', '/']) && name.as_bytes().get(1) != Some(&b':');
+    (super::title() == crate::game::Title::CreatureIsle && relative && !host_path(name).exists()).then(|| format!("..\\{name}"))
+}
+
 fn create_file(c: &mut Cpu) -> u32 {
-    let (name, access, disp) = (cstr(arg(c, 0)), arg(c, 1), arg(c, 4));
+    let (mut name, access, mut disp) = (cstr(arg(c, 0)), arg(c, 1), arg(c, 4));
+    // an existing file (OPEN_EXISTING) may be the main game's; one to empty (TRUNCATE_EXISTING)
+    // is made in the add-on's folder (0x8cd300)
+    if matches!(disp, 3 | 5) {
+        if let Some(main) = in_main_game(&name) {
+            (name, disp) = if disp == 3 { (main, disp) } else { (name, 2) };
+        }
+    }
     if skipped_video(&name) {
         set_last_error(ERROR_FILE_NOT_FOUND);
         return INVALID_HANDLE;
@@ -1213,11 +1231,15 @@ fn attributes(md: &std::fs::Metadata) -> u32 {
 
 fn get_file_attributes(c: &mut Cpu) -> u32 {
     let name = cstr(arg(c, 0));
+    let name = in_main_game(&name).unwrap_or(name);
     // a skipped video is missing here too: the game tests it first (`_access`) and, when it
     // is there but cannot be opened, waits 25 s for its end (0x642850)
     match std::fs::metadata(host_path(&name)).ok().filter(|_| !skipped_video(&name)) {
         Some(md) => attributes(&md),
         None => {
+            if trace_files() {
+                log!("GetFileAttributesA {name}: missing");
+            }
             set_last_error(ERROR_FILE_NOT_FOUND);
             INVALID_HANDLE
         }
@@ -1341,11 +1363,11 @@ fn find_close(c: &mut Cpu) -> u32 {
     objects().map.remove(&arg(c, 0)).is_some() as u32
 }
 
-/// GetCurrentDirectoryA(n, buf): the installed game's folder (relative paths are the game
-/// folder's, `host_path`).
+/// GetCurrentDirectoryA(n, buf): the program's folder (relative paths start there,
+/// `host_path`).
 fn get_current_directory(c: &mut Cpu) -> u32 {
     let (n, buf) = (arg(c, 0), arg(c, 1));
-    let dir = super::INSTALL_DIR;
+    let dir = super::exe_dir();
     if (dir.len() as u32) >= n {
         return dir.len() as u32 + 1;
     }
@@ -1360,7 +1382,7 @@ fn get_full_path_name(c: &mut Cpu) -> u32 {
     } else if let Some(rest) = name.strip_prefix(['\\', '/']) {
         format!("C:\\{rest}")
     } else {
-        format!("{}\\{}", super::INSTALL_DIR, name.trim_start_matches(".\\"))
+        format!("{}\\{}", super::exe_dir(), name.trim_start_matches(".\\"))
     };
     if (full.len() as u32) >= n {
         return full.len() as u32 + 1;
@@ -1494,7 +1516,7 @@ fn get_system_directory(c: &mut Cpu) -> u32 {
 }
 /// GetTempPathA(n, buf): the game folder.
 fn get_temp_path(c: &mut Cpu) -> u32 {
-    put_cstr(arg(c, 1), &format!("{}\\", super::INSTALL_DIR), arg(c, 0))
+    put_cstr(arg(c, 1), &format!("{}\\", super::exe_dir()), arg(c, 0))
 }
 /// GetTempFileNameA(dir, prefix, unique, buf)
 fn get_temp_file_name(c: &mut Cpu) -> u32 {
@@ -2067,6 +2089,7 @@ pub const IMPORTS: &[Import] = &[
     ("VirtualAlloc", 4, virtual_alloc),
     ("VirtualFree", 3, virtual_free),
     ("VirtualProtect", 4, virtual_protect),
+    ("FlushInstructionCache", 3, |_| 1),
     ("GlobalAlloc", 2, global_alloc),
     ("GlobalFree", 1, global_free),
     ("GlobalLock", 1, global_same),

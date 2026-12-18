@@ -1,7 +1,7 @@
 //! Black & White's launcher (after recomp_kit's): installs the game from the player's own CD
 //! image and the two patches it needs (1.20, the official one, then the unofficial 1.42 whose
-//! runblack.exe has no SafeDisc), backs up the saves and starts the game. Its look is the
-//! game's mood (theme.rs). It goes next to the game's program:
+//! runblack.exe has no SafeDisc), the add-on Creature Isle from its CD image and the unofficial
+//! patch 1.24, backs up the saves and starts either game. Its look is the game's mood (theme.rs). It goes next to the game's program:
 //!
 //! ```text
 //! cargo build --release                                  (the game: target/release/black_white_recomp)
@@ -17,7 +17,7 @@ mod display;
 mod saves;
 mod theme;
 
-use black_white_recomp::{rtpatch, setup};
+use black_white_recomp::{game, rtpatch, setup};
 use eframe::egui::{self, ComboBox, RichText, vec2};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -29,9 +29,12 @@ const GAME_FOLDER: &str = "BlackWhite";
 const PROGRAM: &str = "black_white_recomp";
 /// The size of patch 1.42's runblack.exe: the only one that runs (the others have SafeDisc).
 const PATCHED_EXE_SIZE: u64 = 8_663_040;
+/// The size of patch 1.24's CreatureIsle.exe, the add-on's only one that runs.
+const PATCHED_ISLE_SIZE: u64 = 9_165_824;
 /// Where the patches are to be had (the Black & White community's site).
 const LINK_120: &str = "https://www.bwgame.net/downloads/v1-2-patch.130/";
 const LINK_142: &str = "https://www.bwgame.net/downloads/black-white-unofficial-patch-v1-42.1418/";
+const LINK_124: &str = "https://www.bwgame.net/downloads/black-white-creature-isle-unofficial-patch-v1-24.1459/";
 
 fn main() -> eframe::Result {
     // patch 1.20's RTPatch runs in a child process of this program
@@ -82,8 +85,22 @@ enum Installed {
 }
 
 fn installed(dir: &Path) -> Installed {
-    match std::fs::metadata(dir.join("runblack.exe")) {
-        Ok(m) if m.len() == PATCHED_EXE_SIZE => Installed::Yes,
+    state_of(&dir.join(game::EXE), PATCHED_EXE_SIZE)
+}
+
+/// The add-on, in its folder below the game's.
+fn isle_installed(dir: &Path) -> Installed {
+    state_of(&dir.join(game::ISLE_DIR).join(game::ISLE_EXE), PATCHED_ISLE_SIZE)
+}
+
+/// Whether the game was installed before the launcher copied the CD's music.
+fn without_music(dir: &Path) -> bool {
+    !dir.join("Audio").join("Music").join("align").is_dir()
+}
+
+fn state_of(exe: &Path, size: u64) -> Installed {
+    match std::fs::metadata(exe) {
+        Ok(m) if m.len() == size => Installed::Yes,
         Ok(_) => Installed::Unpatched,
         Err(_) => Installed::No,
     }
@@ -112,10 +129,25 @@ fn find(test: impl Fn(&str, &Path) -> bool) -> Option<PathBuf> {
     None
 }
 
+fn found_disc(test: impl Fn(&str) -> bool) -> Option<PathBuf> {
+    find(|n, _| test(n) && n.ends_with(".cue")).or_else(|| find(|n, _| test(n) && [".bin", ".iso", ".img"].iter().any(|e| n.ends_with(e))))
+}
+
+fn is_isle(name: &str) -> bool {
+    name.contains("insel") || name.contains("isle")
+}
+
 fn found_image() -> Option<PathBuf> {
-    let main_disc = |n: &str| n.contains("black") && !n.contains("insel") && !n.contains("isle") && !n.contains("patch");
-    find(|n, _| main_disc(n) && n.ends_with(".cue"))
-        .or_else(|| find(|n, _| main_disc(n) && [".bin", ".iso", ".img"].iter().any(|e| n.ends_with(e))))
+    found_disc(|n| n.contains("black") && !is_isle(n) && !n.contains("patch"))
+}
+
+fn found_isle_image() -> Option<PathBuf> {
+    found_disc(is_isle)
+}
+
+/// Patch 1.24 (BWCIFanPatchInstaller.exe).
+fn found_patch124() -> Option<PathBuf> {
+    find(|n, _| n.ends_with(".exe") && n.contains("patch") && (n.contains("bwci") || is_isle(n)))
 }
 
 fn found_patch(version: &[&str]) -> Option<PathBuf> {
@@ -157,6 +189,13 @@ fn open(target: &str) -> std::io::Result<()> {
     Command::new(program).arg(target).spawn().map(drop)
 }
 
+/// What the launcher sets up or starts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Game,
+    Isle,
+}
+
 /// What the task on its own thread reports.
 enum Msg {
     Progress(String),
@@ -170,6 +209,7 @@ struct App {
     settings: saves::Settings,
     dir: PathBuf,
     state: Installed,
+    isle: Installed,
     backups: Vec<String>,
     backup: usize,
     status: String,
@@ -197,6 +237,8 @@ impl App {
         fill(&mut settings.image, found_image);
         fill(&mut settings.patch120, || found_patch(&["1_20", "1.20", "120"]));
         fill(&mut settings.patch142, found_patch142);
+        fill(&mut settings.isle_image, found_isle_image);
+        fill(&mut settings.patch124, found_patch124);
         let state = installed(&dir);
         let status = match state {
             Installed::Yes => "Ready.".into(),
@@ -206,6 +248,7 @@ impl App {
         let mut app = App {
             tab: 0,
             settings,
+            isle: isle_installed(&dir),
             dir,
             state,
             backups: Vec::new(),
@@ -239,8 +282,19 @@ impl App {
     }
 
     /// What is missing for an installation; None when everything is chosen.
-    fn missing(&self) -> Option<&'static str> {
+    fn missing(&self, part: Part) -> Option<&'static str> {
         let s = &self.settings;
+        if part == Part::Isle {
+            return if self.state != Installed::Yes {
+                Some("Install Black & White first: Creature Isle needs it.")
+            } else if !Path::new(s.isle_image.trim()).is_file() {
+                Some("Choose an image of your Creature Isle CD first.")
+            } else if !Path::new(s.patch124.trim()).is_file() {
+                Some("Patch 1.24 is missing (BWCIFanPatchInstaller.exe).")
+            } else {
+                None
+            };
+        }
         if !Path::new(s.image.trim()).is_file() {
             Some("Choose an image of your Black & White CD first.")
         } else if !Path::new(s.patch120.trim()).is_file() {
@@ -252,12 +306,16 @@ impl App {
         }
     }
 
-    /// Set the game up (when `install`, or when it is not), on a thread of its own; then start
-    /// it with `play`.
-    fn run(&mut self, install: bool, play: bool) {
+    /// Set the game or the add-on up (when `install`, or when it is not), on a thread of its
+    /// own; then start it with `play`.
+    fn run(&mut self, part: Part, install: bool, play: bool) {
         self.save_settings();
-        let install = install || self.state != Installed::Yes;
-        if install && let Some(m) = self.missing() {
+        let (state, name) = match part {
+            Part::Game => (self.state, "the game"),
+            Part::Isle => (self.isle, "Creature Isle"),
+        };
+        let install = install || state != Installed::Yes;
+        if install && let Some(m) = self.missing(part) {
             self.say(m, true);
             return;
         }
@@ -267,7 +325,7 @@ impl App {
             return;
         }
         self.busy = true;
-        self.say(if install { "Installing the game..." } else { "Starting the game..." }, false);
+        self.say(if install { format!("Installing {name}...") } else { format!("Starting {name}...") }, false);
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         let s = self.settings.clone();
         let dir = self.dir.clone();
@@ -277,19 +335,26 @@ impl App {
                 ctx.request_repaint();
             };
             let result = (|| {
-                if install {
-                    let step = |stage: &str| {
-                        let (tx, ctx) = (tx.clone(), ctx.clone());
-                        let stage = stage.to_string();
-                        let mut count = 0;
-                        move |_: &Path| {
-                            count += 1;
-                            if count % 25 == 0 {
-                                let _ = tx.send(Msg::Progress(format!("{stage}: {count} files")));
-                                ctx.request_repaint();
-                            }
+                let step = |stage: &str| {
+                    let (tx, ctx) = (tx.clone(), ctx.clone());
+                    let stage = stage.to_string();
+                    let mut count = 0;
+                    move |_: &Path| {
+                        count += 1;
+                        if count % 25 == 0 {
+                            let _ = tx.send(Msg::Progress(format!("{stage}: {count} files")));
+                            ctx.request_repaint();
                         }
-                    };
+                    }
+                };
+                if install && part == Part::Isle {
+                    let disc = disc_file(Path::new(s.isle_image.trim()))?;
+                    send(Msg::Progress("Creature Isle: unpacking files...".into()));
+                    setup::install_isle(&disc, Path::new(s.patch124.trim()), &dir, &mut step("Creature Isle"))?;
+                    if isle_installed(&dir) != Installed::Yes {
+                        return Err("After patch 1.24, CreatureIsle.exe is not the expected version (9,165,824 bytes).".to_string());
+                    }
+                } else if install {
                     let disc = disc_file(Path::new(s.image.trim()))?;
                     send(Msg::Progress("CD image: unpacking files...".into()));
                     let r = setup::install(&disc, &dir, step("CD image"))?;
@@ -308,10 +373,14 @@ impl App {
                     }
                 }
                 if let Some(program) = program.filter(|_| play) {
-                    Command::new(&program).arg(&dir).spawn().map_err(|e| format!("Cannot start {}: {e}", program.display()))?;
+                    let mut c = Command::new(&program);
+                    if part == Part::Isle {
+                        c.arg("--creature-isle");
+                    }
+                    c.arg(&dir).spawn().map_err(|e| format!("Cannot start {}: {e}", program.display()))?;
                     send(Msg::Launched);
                 } else {
-                    send(Msg::Done("The game is installed.".into()));
+                    send(Msg::Done(if part == Part::Isle { "Creature Isle is installed." } else { "The game is installed." }.into()));
                 }
                 Ok(())
             })();
@@ -328,11 +397,13 @@ impl App {
                 Msg::Done(t) => {
                     self.busy = false;
                     self.state = installed(&self.dir);
+                    self.isle = isle_installed(&self.dir);
                     self.say(t, false);
                 }
                 Msg::Failed(t) => {
                     self.busy = false;
                     self.state = installed(&self.dir);
+                    self.isle = isle_installed(&self.dir);
                     self.say(t, true);
                 }
                 Msg::Launched => {
@@ -407,6 +478,9 @@ impl App {
         if self.state != Installed::No {
             theme::note(ui, "Installing again rewrites the game's files; profiles and saved games stay.");
         }
+        if self.state == Installed::Yes && without_music(&self.dir) {
+            ui.label(RichText::new("The world's music is missing (older versions of this launcher left it on the CD): install again.").color(theme::ERROR).size(13.5));
+        }
         if folder {
             let dir = if self.dir.is_dir() { self.dir.clone() } else { self.dir.parent().map(Path::to_path_buf).unwrap_or_default() };
             if let Err(e) = open(&dir.display().to_string()) {
@@ -414,7 +488,38 @@ impl App {
             }
         }
         if install {
-            self.run(true, false);
+            self.run(Part::Game, true, false);
+        }
+    }
+
+    /// The add-on: its state, its two files.
+    fn isle_tab(&mut self, ui: &mut egui::Ui) {
+        theme::section(ui, "Creature Isle (add-on)");
+        let (text, colour) = match self.isle {
+            Installed::Yes => ("Installed.".to_string(), theme::GOOD),
+            Installed::Unpatched => ("Installed without patch 1.24: install it again.".to_string(), theme::ERROR),
+            Installed::No => ("Not installed. It needs Black & White installed.".to_string(), theme::DIM),
+        };
+        ui.label(RichText::new(text).color(colour).size(13.5));
+        ui.add_space(4.0);
+        theme::note(ui, "An image of your own Creature Isle CD and the unofficial patch 1.24, whose CreatureIsle.exe runs without SafeDisc. The game's patches are not for the add-on.");
+        Self::file_row(ui, "CD image", &mut self.settings.isle_image, ("CD image", &["cue", "bin", "iso", "img"]), false);
+        Self::file_row(ui, "Patch 1.24", &mut self.settings.patch124, ("Patch 1.24", &["exe"]), false);
+        let mut clicked = false;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Download:").color(theme::DIM).size(13.5));
+            if theme::link(ui, "Patch 1.24 (bwgame.net)").on_hover_text(LINK_124).clicked()
+                && let Err(e) = open(LINK_124)
+            {
+                self.say(format!("Cannot open {LINK_124}: {e}"), true);
+            }
+        });
+        ui.add_space(8.0);
+        ui.add_enabled_ui(self.state == Installed::Yes, |ui| {
+            clicked = theme::button(ui, if self.isle == Installed::No { "Install" } else { "Install again" }).clicked();
+        });
+        if clicked {
+            self.run(Part::Isle, true, false);
         }
     }
 
@@ -633,7 +738,7 @@ impl eframe::App for App {
         let full = ui.max_rect();
         theme::background(ui.painter(), full);
         let inner = full.shrink2(vec2(22.0, 14.0));
-        let titles = ["Game", "Display", "Saves"];
+        let titles = ["Game", "Creature Isle", "Display", "Saves"];
         ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
             ui.add_enabled_ui(!self.busy, |ui| {
                 theme::header(ui, env!("CARGO_PKG_VERSION"));
@@ -652,7 +757,8 @@ impl eframe::App for App {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(22.0, 16.0))), |ui| {
                     egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| match self.tab {
                         0 => self.game_tab(ui),
-                        1 => self.display_tab(ui),
+                        1 => self.isle_tab(ui),
+                        2 => self.display_tab(ui),
                         _ => self.saves_tab(ui),
                     });
                 });
@@ -667,7 +773,10 @@ impl eframe::App for App {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.add_enabled_ui(!self.busy, |ui| {
                             if theme::big_button(ui, "Play", vec2(170.0, 42.0), true).clicked() {
-                                self.run(false, true);
+                                self.run(Part::Game, false, true);
+                            }
+                            if self.isle == Installed::Yes && theme::big_button(ui, "Creature Isle", vec2(190.0, 42.0), true).clicked() {
+                                self.run(Part::Isle, false, true);
                             }
                         });
                         ui.add(egui::Label::new(RichText::new(&self.status).color(colour)).wrap());

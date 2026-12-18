@@ -8,7 +8,8 @@ pub struct Section {
     pub vsize: u32,
     pub raw: u32,
     pub rsize: u32,
-    /// holds code (IMAGE_SCN_CNT_CODE or IMAGE_SCN_MEM_EXECUTE)
+    /// holds code (IMAGE_SCN_CNT_CODE or IMAGE_SCN_MEM_EXECUTE, or the entry point: the
+    /// CreatureIsle.exe of patch 1.24 has every section marked as data)
     pub exec: bool,
 }
 
@@ -41,7 +42,7 @@ impl Image {
         let opt = le16(&data, pe + 20) as usize;
         let base = le32(&data, pe + 24 + 28);
         let entry = base + le32(&data, pe + 24 + 16);
-        let sections = (0..nsec)
+        let mut sections: Vec<Section> = (0..nsec)
             .map(|i| {
                 let o = pe + 24 + opt + i * 40;
                 let name = data[o..o + 8].iter().take_while(|&&b| b != 0).map(|&b| b as char).collect();
@@ -55,6 +56,9 @@ impl Image {
                 }
             })
             .collect();
+        if let Some(s) = sections.iter_mut().find(|s| entry >= s.va && entry < s.va + s.vsize.max(s.rsize)) {
+            s.exec = true;
+        }
         Ok(Image { data, base, entry, sections })
     }
 

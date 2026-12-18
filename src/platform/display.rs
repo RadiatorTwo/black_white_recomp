@@ -93,24 +93,6 @@ pub fn request_screen_at(w: u32, h: u32) {
     PENDING.store(w << 16 | h, Ordering::Relaxed);
 }
 
-/// The game's display object (0xe85050), its width and height at +8 (two words).
-const DISPLAY_OBJECT: u32 = 0xe8_5050;
-/// The display object's set-up (thiscall, width, height, depth; 3 is failure): the surfaces
-/// and the Direct3D device made again at the new size.
-const SET_UP: u32 = 0x7d_dcb0;
-/// The 3D engine's screen size (ecx width, edx height): 0xe839e4.., halves, aspect, projection.
-const ENGINE_SIZE: u32 = 0x81_9030;
-/// Buffers per screen row: made for a height (ecx) and freed (what the engine's restore and
-/// release do, 0x82b512, 0x82b5c1).
-const ROW_BUFFERS: u32 = 0x87_92e0;
-const ROW_BUFFERS_FREE: u32 = 0x87_94a0;
-/// The display object's screen rectangle (left, top, right, bottom).
-const SCREEN_RECT: u32 = 0xe8_5098;
-/// The 2D drawing's screen width and height.
-const SCREEN_2D: u32 = 0xef_6530;
-/// The HUD's symbols in the bottom right corner as last made (24 entries of 16 bytes).
-const HUD_LIST: u32 = 0xd4_e940;
-
 /// The game's screen at a new size, in the middle of a game.
 ///
 /// Not the game's own SetMode (0x7ddc40, called at its start and by its config script's mode
@@ -123,35 +105,36 @@ const HUD_LIST: u32 = 0xd4_e940;
 /// enough: the textures, objects and materials stay as they are.
 fn set_mode(c: &mut crate::rt::Cpu, w: u32, h: u32, depth: u32) -> u32 {
     let m = super::mem();
-    c.r[crate::rt::ECX] = DISPLAY_OBJECT;
-    let r = super::guest_call(c, SET_UP, &[w, h, depth]);
+    let f = super::fixed::fixed();
+    c.r[crate::rt::ECX] = f.display_object;
+    let r = super::guest_call(c, f.set_up, &[w, h, depth]);
     if r == 3 {
         return r;
     }
-    m.wr32(DISPLAY_OBJECT + 4, 1);
+    m.wr32(f.display_object + 4, 1);
     // the size the set-up took (as the engine's start 0x818c60 gets it, from 0x82b46b)
-    let size = m.rd32(DISPLAY_OBJECT + 8);
+    let size = m.rd32(f.display_object + 8);
     c.r[crate::rt::ECX] = size & 0xffff;
     c.r[crate::rt::EDX] = size >> 16;
-    super::guest_call(c, ENGINE_SIZE, &[]);
+    super::guest_call(c, f.engine_size, &[]);
     // the screen rectangle the 2D drawer clips to (0x7e41b0), set after SetMode only at the
     // start (0x64314b): left, top 0, right width - 2, bottom height - 2
-    m.wr32(SCREEN_RECT, 0);
-    m.wr32(SCREEN_RECT + 4, 0);
-    m.wr32(SCREEN_RECT + 8, (size & 0xffff) - 2);
-    m.wr32(SCREEN_RECT + 12, (size >> 16) - 2);
+    m.wr32(f.screen_rect, 0);
+    m.wr32(f.screen_rect + 4, 0);
+    m.wr32(f.screen_rect + 8, (size & 0xffff) - 2);
+    m.wr32(f.screen_rect + 12, (size >> 16) - 2);
     // the 2D drawing's screen size (0x842b40, also only at the start, 0x643119)
-    m.wr32(SCREEN_2D, size & 0xffff);
-    m.wr32(SCREEN_2D + 4, size >> 16);
+    m.wr32(f.screen_2d, size & 0xffff);
+    m.wr32(f.screen_2d + 4, size >> 16);
     // the HUD's symbols in the bottom right corner get their place when they are made
     // (0x68aed0), and are made again only when their list differs from the last one (0x68aba0,
     // every frame): they stayed at the old corner
-    m.wr32(HUD_LIST, u32::MAX);
+    m.wr32(f.hud_list, u32::MAX);
     // the buffers per screen row (height / 2 entries), made once for the start's height: a
     // taller screen drew past them (broken villagers' feet)
-    super::guest_call(c, ROW_BUFFERS_FREE, &[]);
+    super::guest_call(c, f.row_buffers_free, &[]);
     c.r[crate::rt::ECX] = size >> 16;
-    super::guest_call(c, ROW_BUFFERS, &[]);
+    super::guest_call(c, f.row_buffers, &[]);
     r
 }
 

@@ -16,6 +16,7 @@ pub mod dinput;
 pub mod display;
 pub mod dsound;
 pub mod dxt;
+mod fixed;
 pub mod fps;
 pub mod frame_limit;
 pub mod gdi32;
@@ -23,6 +24,7 @@ pub mod gl;
 pub mod kernel32;
 pub mod lionhead;
 pub mod misc;
+pub mod msacm;
 pub mod options;
 pub mod sample;
 pub mod small;
@@ -35,6 +37,7 @@ pub mod winmm;
 pub mod winsock;
 
 pub use crate::image::ResId;
+use crate::game::Title;
 use crate::image::Image;
 use crate::rt::{self, Cpu, EAX, ESP, Event, Memory};
 use std::cell::Cell;
@@ -627,15 +630,30 @@ pub fn new_thread_cpu() -> Cpu {
 // ---- files --------------------------------------------------------------------------------------
 
 static GAME_DIR: OnceLock<PathBuf> = OnceLock::new();
+static TITLE: OnceLock<Title> = OnceLock::new();
+
+/// The program that runs (the main game before `run_game`: the launcher, RTPatch).
+pub fn title() -> Title {
+    TITLE.get().copied().unwrap_or(Title::BlackWhite)
+}
 
 /// The game's folder (as `setup::install` makes it: runblack.exe, Data, Scripts, ...).
 pub fn game_dir() -> &'static Path {
     GAME_DIR.get().expect("game folder not set")
 }
 
-/// The installed game's folder as the game sees it (`kernel32::EXE_PATH`, the registry);
-/// the CD is drive D:. Both are the game folder.
+/// The installed game's folder as the game sees it (`kernel32::exe_path`, the registry);
+/// the CD is drive D:. Both are the game folder (the add-on's CD is the add-on's folder).
 pub const INSTALL_DIR: &str = "C:\\Black & White";
+
+/// The running program's folder as the game sees it, its current folder: the add-on's lies
+/// below the main game's.
+pub fn exe_dir() -> &'static str {
+    match title() {
+        Title::BlackWhite => INSTALL_DIR,
+        Title::CreatureIsle => "C:\\Black & White\\CreatureIsle",
+    }
+}
 
 /// Whether a guest path is on the CD (D:), which cannot be written (the game's CD check tries).
 pub fn on_cd(guest: &str) -> bool {
@@ -643,15 +661,34 @@ pub fn on_cd(guest: &str) -> bool {
 }
 
 /// A guest path ("D:\Maps\x.mad", "C:\Hogs\save.dat", "maps\x.mad") as a host path inside the
-/// game folder, each part matched case-insensitively against what exists.
+/// game folder, each part matched case-insensitively against what exists. Relative ones start
+/// at the running program's folder (`exe_dir`; the add-on names the main game's files
+/// `..\Data\...`); `..` never leaves the game folder.
 pub fn host_path(guest: &str) -> PathBuf {
     let install = &INSTALL_DIR[2..];
+    let full;
+    let guest = if guest.starts_with(['\\', '/']) || guest.as_bytes().get(1) == Some(&b':') {
+        guest
+    } else {
+        full = format!("{}\\{guest}", exe_dir());
+        &full
+    };
     let mut g = if guest.len() >= 2 && guest.as_bytes()[1] == b':' { &guest[2..] } else { guest };
-    if !on_cd(guest) && g.len() >= install.len() && g[..install.len()].eq_ignore_ascii_case(install) {
+    let cd;
+    if on_cd(guest) && title() == Title::CreatureIsle {
+        cd = format!("{}\\{g}", crate::game::ISLE_DIR);
+        g = &cd;
+    } else if !on_cd(guest) && g.len() >= install.len() && g[..install.len()].eq_ignore_ascii_case(install) {
         g = &g[install.len()..];
     }
     let mut p = game_dir().to_path_buf();
     for part in g.split(['\\', '/']).filter(|s| !s.is_empty() && *s != ".") {
+        if part == ".." {
+            if p != game_dir() {
+                p.pop();
+            }
+            continue;
+        }
         let found = std::fs::read_dir(&p)
             .ok()
             .and_then(|d| d.flatten().map(|e| e.file_name()).find(|n| n.to_string_lossy().eq_ignore_ascii_case(part)));
@@ -712,6 +749,7 @@ fn find_import(dll: &str, name: &str) -> Option<&'static Import> {
         "DDRAW.DLL" => &[ddraw::IMPORTS],
         "DSOUND.DLL" => &[dsound::IMPORTS],
         "WINMM.DLL" => &[dsound::IMPORTS, misc::IMPORTS, winmm::IMPORTS, waveout::IMPORTS, winmm::WAVE_IMPORTS],
+        "MSACM32.DLL" => &[msacm::IMPORTS],
         "OLE32.DLL" => &[misc::IMPORTS, small::OLE32_IMPORTS],
         "DINPUT.DLL" => &[dinput::IMPORTS],
         "LHDIALOGLIB.DLL" => &[lionhead::DIALOG_IMPORTS],
@@ -723,11 +761,28 @@ fn find_import(dll: &str, name: &str) -> Option<&'static Import> {
         "VERSION.DLL" => &[small::VERSION_IMPORTS],
         _ => &[misc::IMPORTS],
     };
+    let name = match dll.to_ascii_uppercase().as_str() {
+        "WSOCK32.DLL" => winsock::NAMES.iter().find(|n| n.0 == name).map_or(name, |n| n.1),
+        _ => name,
+    };
     tables.iter().flat_map(|t| t.iter()).find(|i| i.0 == name)
 }
 
 /// Game functions replaced by our own (`jit::compile`).
-pub const HOOKS: &[(u32, crate::rt::Hook)] = &[];
+pub fn hooks(title: Title) -> &'static [(u32, rt::Hook)] {
+    match title {
+        Title::BlackWhite => &[],
+        // It puts code of its own before CreateFileA and GetFileAttributesA that looks in the
+        // main game's folder for files missing in the add-on's: hand-written (returns with
+        // `jmp edx`, which the recompiled code cannot follow). `kernel32::in_main_game` does it.
+        // In the EXE, LHaudiodllR and ScriptLibraryR.
+        Title::CreatureIsle => &[(0x8c_d0d0, just_return), (0x1011_f5b0, just_return), (0x1062_2220, just_return)],
+    }
+}
+
+fn just_return(c: &mut Cpu) {
+    c.r[ESP] += 4;
+}
 
 /// A game DLL in guest memory (recompiled with the EXE).
 pub struct Module {
@@ -762,9 +817,9 @@ impl Module {
         self.path.rsplit('/').next().unwrap()
     }
 
-    /// The path the game sees (below `INSTALL_DIR`).
+    /// The path the game sees (below `exe_dir`).
     pub fn guest_path(&self) -> String {
-        format!("{INSTALL_DIR}\\{}", self.path.replace('/', "\\"))
+        format!("{}\\{}", exe_dir(), self.path.replace('/', "\\"))
     }
 
     /// An export by name or `#ordinal`: its address (0 if there is none).
@@ -857,8 +912,11 @@ fn load_image(img: &Image) {
 /// EXE on this thread (which needs a large stack: guest calls nest on it). The DllMains of the
 /// DLLs the EXE imports (directly or through another DLL) run first, each after the DLLs it
 /// imports, as Windows does; the others' when the game loads them (`kernel32` LoadLibraryA).
-/// Returns the exit code.
+/// `game_dir` is the program's folder (the add-on's lies in the main game's). Returns the exit
+/// code.
 pub fn run_game(game: &crate::game::Game, game_dir: PathBuf) -> u32 {
+    let _ = TITLE.set(game.title);
+    let game_dir = game.title.root(&game_dir);
     let _ = GAME_DIR.set(game_dir);
     let _ = MEM.set(Memory::reserve());
     let m = mem();
