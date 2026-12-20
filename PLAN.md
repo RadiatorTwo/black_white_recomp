@@ -2,6 +2,14 @@
 
 ## Done
 
+- 2026-12-21: Speed, step 1: the world (800x600, no VSync, unlimited) ~69 -> ~136 fps. The
+  recompiler core from recomp_kit (fixed memory base, inlining, flag liveness, x87 cache and
+  versions, dense lookups), the turn with a time slice, quick imports keeping the turn, the
+  Direct3D draw path without allocations and with a vertex ring, LTO; the profiler works (it
+  never sampled before) and shows imports, ntdll, the turn per thread and guest
+  instructions. Found: CPUID gave the feature bits in ebx, MMX was never seen by the game.
+  CLAUDE.md "Speed".
+
 - 2026-12-19: Creature Isle (the add-on) runs, from its opening scenes into the world, with
   saving and loading: `--creature-isle`, unofficial patch 1.24 (CLAUDE.md, "Creature Isle").
   Launcher: tab Creature Isle (install) and a button that starts it; backups also hold the
@@ -101,6 +109,14 @@ may remain.
 
 ## Next
 
+0. Speed, step 2 (the goal: ~1000 fps on this machine, worst frames counted; recomp_kit
+   GUIDE 8a): the landscape function 0x874aa0 (13-25% of the world) and 0x81dd90 (7-10%)
+   onto the GPU (the user's decision 2026-12-21: geometry is not rewritten in Rust, it goes
+   to shaders: find what they compute per vertex, feed the source data to GL and transform
+   there); GL batches across texture changes
+   (bindless textures or arrays: ~220 batches a picture, ~5% in the driver); the hitch of
+   ~76,000 WriteFile calls in 2 s (a save in the world, 21% then); worst frame times with the
+   frame display; remove the unused front-end recording code (`RECORD_MENU`).
 1. Keep playing further into the game (later lands, saving and loading, miracles, the
    creature's learning) and fix what breaks.
 2. Check in the world that sounds sit right in 3D (`dsound.rs`: rolloff and left/right only,

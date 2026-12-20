@@ -31,6 +31,8 @@ libc = "0.2"
 
 [profile.release]
 debug = "line-tables-only" # function names in crash reports
+# across crates (glow, the hashers, std): without it small calls stay real calls
+lto = "thin"
 
 [profile.dev]
 opt-level = 1

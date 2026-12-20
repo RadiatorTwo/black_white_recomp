@@ -44,7 +44,7 @@ impl Guest {
         let mut code = Code::new(&img);
         let prog = Program::build(&mut code, &ranges);
         // code that writes its own fields is recompiled like the game's renderer
-        let smc = Smc::find(&prog, &mut code);
+        let smc = Smc::find(&prog, &mut code, &Default::default());
         let c = compile(&prog, &smc, &mut code, &[]);
         assert_eq!(c.stats.complete, snippets.len(), "not supported: {:?}", c.stats.missing);
         let mem = Memory::reserve();

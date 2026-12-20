@@ -1033,6 +1033,7 @@ fn s_flip(c: &mut Cpu) -> u32 {
         super::frame_limit::pace();
     }
     super::stats::picture();
+    super::sample::FLIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // a picture Direct3D drew (all of a mission's) is shown from the GPU as it is, not read
     // back into the surface first: the surface's pixels stay behind until something reads them
     super::d3d::finish();

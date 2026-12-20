@@ -11,6 +11,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// The import being run (its thunk index + 1), 0 in guest code.
 pub static IN_IMPORT: AtomicUsize = AtomicUsize::new(0);
 
+/// The top of the sampled thread's stack.
+static STACK_HI: AtomicUsize = AtomicUsize::new(0);
+
+/// Pictures shown (Flips), for the pictures a second in the log.
+pub static FLIPS: AtomicUsize = AtomicUsize::new(0);
+/// Direct3D draw calls and the GL draws made of them, for the log.
+pub static DRAWS: AtomicUsize = AtomicUsize::new(0);
+pub static BATCHES: AtomicUsize = AtomicUsize::new(0);
+
 #[cfg(windows)]
 pub fn start() {
     use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, GetThreadContext};
@@ -21,8 +30,17 @@ pub fn start() {
         return;
     }
     let h = unsafe { OpenThread(THREAD_GET_CONTEXT | THREAD_SUSPEND_RESUME, 0, GetCurrentThreadId()) } as usize;
+    // the sampled thread's stack ends here: the walk for our own frames stops before it
+    let mut stack_lo = 0usize;
+    let mut stack_hi = 0usize;
+    unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits(&mut stack_lo, &mut stack_hi) };
+    STACK_HI.store(stack_hi, Ordering::Relaxed);
     std::thread::spawn(move || {
-        let Some(d) = crate::rt::DISPATCH.get() else { return };
+        let Some(d) = crate::rt::DISPATCH.get() else {
+            log!("sample: no compiled code, no samples");
+            return;
+        };
+        log!("sample: started");
         let mut fns: Vec<(usize, u32)> = d.table.iter().map(|&(g, p)| (p, g)).collect();
         fns.sort_unstable();
         let lo = fns.first().map_or(0, |f| f.0);
@@ -40,29 +58,53 @@ pub fn start() {
             v.sort_unstable();
             v
         };
+        let (exe_lo, exe_hi) = own_module();
         let mut counts: HashMap<String, u32> = HashMap::new();
+        let mut insns: HashMap<u32, u32> = HashMap::new();
         let mut t = std::time::Instant::now();
         let mut total = 0u32;
+        let mut failed = 0u32;
         loop {
             std::thread::sleep(std::time::Duration::from_millis(1));
-            let mut ctx: CONTEXT = unsafe { std::mem::zeroed() };
+            // GetThreadContext wants the CONTEXT 16-byte aligned (else error 998)
+            #[repr(C, align(16))]
+            struct Aligned(CONTEXT);
+            let mut ctx = Aligned(unsafe { std::mem::zeroed() });
+            let ctx = &mut ctx.0;
             ctx.ContextFlags = 0x0010_0001; // CONTEXT_CONTROL (AMD64)
             let rip = unsafe {
                 if SuspendThread(h as _) == u32::MAX {
+                    log!("sample: SuspendThread failed ({}), no samples", std::io::Error::last_os_error());
                     return;
                 }
-                let ok = GetThreadContext(h as _, &mut ctx);
+                let ok = GetThreadContext(h as _, ctx);
                 let imp = IN_IMPORT.load(Ordering::Relaxed);
                 ResumeThread(h as _);
                 if ok == 0 {
+                    failed += 1;
+                    if failed == 1 {
+                        log!("sample: GetThreadContext failed ({})", std::io::Error::last_os_error());
+                    }
                     continue;
                 }
                 (ctx.Rip as usize, imp)
             };
             let stack = ctx.Rsp as usize;
-            let key = if rip.1 != 0 {
+            let deep = deep();
+            let key = if rip.1 != 0 && deep {
+                // BW_SAMPLE=deep: where in the import (our function, or a module and ours under it)
+                let at = if (exe_lo..exe_hi).contains(&rip.0) { symbol(rip.0) } else { outside(rip.0, stack) };
+                format!("import {} : {at}", super::thunk_name(rip.1 - 1))
+            } else if rip.1 != 0 {
                 format!("import {}", super::thunk_name(rip.1 - 1))
+            } else if deep && (exe_lo..exe_hi).contains(&rip.0) {
+                format!("host {}", symbol(rip.0))
             } else if (lo..hi).contains(&rip.0) {
+                if by_insn() {
+                    if let Some(g) = crate::jit::guest_at(rip.0) {
+                        *insns.entry(g).or_default() += 1;
+                    }
+                }
                 let k = fns.partition_point(|f| f.0 <= rip.0);
                 let g = fns[k.saturating_sub(1)].1;
                 format!("guest {}", crate::image::named(g))
@@ -77,7 +119,30 @@ pub fn start() {
             if t.elapsed().as_secs() >= 2 {
                 let mut v: Vec<_> = counts.drain().collect();
                 v.sort_by_key(|e| std::cmp::Reverse(e.1));
-                log!("sample: {total} samples");
+                let secs = t.elapsed().as_secs_f64();
+                let flips = FLIPS.swap(0, Ordering::Relaxed);
+                let per = |n: usize| n as f64 / flips.max(1) as f64;
+                log!(
+                    "sample: {total} samples, {:.1} pictures a second, {:.0} draws and {:.0} batches a picture",
+                    flips as f64 / secs,
+                    per(DRAWS.swap(0, Ordering::Relaxed)),
+                    per(BATCHES.swap(0, Ordering::Relaxed))
+                );
+                {
+                    let held = std::mem::take(&mut *super::HELD_TIME.lock().unwrap());
+                    let list: Vec<String> = held
+                        .iter()
+                        .map(|(a, d)| format!("{}: {:.1}%", if *a == 0 { "main".to_string() } else { crate::image::named(*a) }, 100.0 * d.as_secs_f64() / secs))
+                        .collect();
+                    log!("sample: the turn held by {}", list.join(", "));
+                }
+                if by_insn() {
+                    let mut ins: Vec<_> = insns.drain().collect();
+                    ins.sort_by_key(|e| std::cmp::Reverse(e.1));
+                    for (g, n) in ins.iter().take(40) {
+                        log!("sample: insn {:5.1}% {g:#x}", 100.0 * *n as f64 / total as f64);
+                    }
+                }
                 for (k, n) in v.iter().take(25) {
                     log!("sample: {:5.1}% {k}", 100.0 * *n as f64 / total as f64);
                 }
@@ -106,13 +171,14 @@ fn outside(rip: usize, rsp: usize) -> String {
             String::from_utf16_lossy(&buf[..n]).rsplit('\\').next().unwrap_or("?").to_string()
         }
     };
-    let (lo, hi) = unsafe {
-        let base = GetModuleHandleW(std::ptr::null()) as usize;
-        let nt = base + *((base + 0x3c) as *const u32) as usize;
-        (base, base + *((nt + 0x50) as *const u32) as usize)
-    };
+    let _ = GetModuleHandleW;
+    let (lo, hi) = own_module();
     let mut ours = Vec::new();
-    for k in 0..2048 {
+    let top = STACK_HI.load(Ordering::Relaxed);
+    for k in 0.. {
+        if rsp + 8 * k + 8 > top {
+            break;
+        }
         let v = unsafe { *((rsp + 8 * k) as *const usize) };
         if (lo..hi).contains(&v) {
             ours.push(symbol(v));
@@ -122,7 +188,37 @@ fn outside(rip: usize, rsp: usize) -> String {
             }
         }
     }
-    format!("[{}] <- {}", module(rip), ours.join(" <- "))
+    let inside = if (rsp..top).is_empty() { " (stack pointer outside the thread's stack)" } else { "" };
+    format!("[{} {}]{inside} <- {}", module(rip), symbol(rip), ours.join(" <- "))
+}
+
+/// Is the profiler on (`BW_SAMPLE`)?
+pub fn on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("BW_SAMPLE").is_some())
+}
+
+/// `BW_SAMPLE=deep`: imports and our own code by our function (from the PDB).
+fn deep() -> bool {
+    static DEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DEEP.get_or_init(|| std::env::var("BW_SAMPLE").is_ok_and(|v| v.contains("deep")))
+}
+
+/// `BW_SAMPLE=insn` (or `deep,insn`): the hottest guest instructions too (`jit::guest_at`).
+fn by_insn() -> bool {
+    static INSN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *INSN.get_or_init(|| std::env::var("BW_SAMPLE").is_ok_and(|v| v.contains("insn")))
+}
+
+/// Where our own program lies in memory.
+#[cfg(windows)]
+fn own_module() -> (usize, usize) {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    unsafe {
+        let base = GetModuleHandleW(std::ptr::null()) as usize;
+        let nt = base + *((base + 0x3c) as *const u32) as usize;
+        (base, base + *((nt + 0x50) as *const u32) as usize)
+    }
 }
 
 /// The name of our function at `a` (from the PDB, by dbghelp).

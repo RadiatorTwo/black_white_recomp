@@ -15,7 +15,7 @@ fn main() {
     let mut code = Code::new(&game.all);
     let ranges = game.functions(&mut code);
     let prog = Program::build(&mut code, &ranges);
-    let smc = Smc::find(&prog, &mut code);
+    let smc = Smc::find(&prog, &mut code, &Default::default());
     println!("{} functions, {} entries in all, {} code fields, {} ms", ranges.len(), prog.fns.len(), smc.imm.len() + smc.disp.len(), t.elapsed().as_millis());
     // `--list`: every function's start and end (to compare two versions of discovery)
     if std::env::args().any(|a| a == "--list") {

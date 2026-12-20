@@ -82,6 +82,8 @@ fn run() -> u32 {
             std::process::exit(2);
         }
     };
+    // the guest memory first: at its fixed place the compiled code takes its base as a constant
+    black_white_recomp::platform::reserve_memory();
     jit::on_progress(compile_progress);
     let t = Instant::now();
     splash::progress("Finding the game's functions...", 0.0);
@@ -89,7 +91,7 @@ fn run() -> u32 {
     let ranges = game.functions(&mut code);
     splash::progress("Decoding the game's functions...", 0.08);
     let prog = Program::build(&mut code, &ranges);
-    let smc = Smc::find(&prog, &mut code);
+    let smc = Smc::find(&prog, &mut code, &Default::default());
     let found = t.elapsed().as_millis();
     // the machine code is kept in the game folder, for this program and these files
     let cache = dir.join("compiled.bin");
@@ -134,5 +136,7 @@ fn cache_key(game: &Game) -> Option<[u8; 32]> {
     let mut h = Sha256::new();
     h.update(&own);
     h.update(&game.all.data);
+    // code compiled with the memory's base as a constant only runs with the memory there
+    h.update(black_white_recomp::lift::FIXED_BASE.load(std::sync::atomic::Ordering::Relaxed).to_le_bytes());
     Some(h.finalize().into())
 }

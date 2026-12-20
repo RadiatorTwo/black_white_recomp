@@ -38,6 +38,10 @@ pub struct Cpu {
     /// Nonzero: guest code returns all the way out (generated code checks it after every
     /// call). Set by an `Event` handler.
     pub stop: u32,
+    /// EFLAGS AC (bit 18) and ID (bit 21): no effect, but kept by popfd/pushfd, as programs
+    /// test whether they can toggle them (ID: whether CPUID exists)
+    pub ac: u8,
+    pub id: u8,
 }
 
 pub const EAX: usize = 0;
@@ -45,6 +49,7 @@ pub const ECX: usize = 1;
 pub const EDX: usize = 2;
 pub const EBX: usize = 3;
 pub const ESP: usize = 4;
+pub const EBP: usize = 5;
 pub const ESI: usize = 6;
 pub const EDI: usize = 7;
 
@@ -70,6 +75,8 @@ impl Cpu {
             fcw: 0x37f,
             mm: [0; 8],
             stop: 0,
+            ac: 0,
+            id: 0,
         }
     }
 }
@@ -87,29 +94,128 @@ pub struct Memory {
 unsafe impl Send for Memory {}
 unsafe impl Sync for Memory {}
 
+/// Where the game's address space is reserved if it can be: below 2 GB, so the base is a
+/// constant in the compiled code that fits an instruction's displacement (`[reg + base]`, see
+/// `lift::FIXED_BASE`). Loaded from `Cpu::mem`, it took a register in every function, and the
+/// large ones (Nuclear Strike's polygon set-ups, ~50 KB of machine code) spilled it and read it
+/// back from the stack at nearly every access (+11% frame rate). Above the shared user data
+/// page (0x7ffe0000).
+pub const FIXED_BASE: usize = 0x7fff_0000;
+
 impl Memory {
     pub fn reserve() -> Memory {
+        let base = Self::reserve_at(0);
+        assert!(!base.is_null(), "cannot reserve 4 GB of address space");
+        Memory { base }
+    }
+
+    /// Reserved at `FIXED_BASE` if it is free, else anywhere.
+    pub fn reserve_fixed() -> Memory {
+        match Self::reserve_at(FIXED_BASE) {
+            p if p as usize == FIXED_BASE => Memory { base: p },
+            p => {
+                if !p.is_null() {
+                    // (unix: the address was only a hint)
+                    #[cfg(unix)]
+                    unsafe {
+                        libc::munmap(p as _, GUEST_SPAN);
+                    }
+                }
+                Self::reserve()
+            }
+        }
+    }
+
+    /// Null if the space is not free.
+    fn reserve_at(at: usize) -> *mut u8 {
         #[cfg(windows)]
         let base = unsafe {
             use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc};
             const MEM_WRITE_WATCH: u32 = 0x20_0000;
-            // write watch: the pages an extra picture writes are found by it (platform::fps)
-            VirtualAlloc(std::ptr::null(), GUEST_SPAN, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_NOACCESS) as *mut u8
+            // write watch: what guest code wrote can be asked for (`written`; pictures between
+            // logic frames put back only the pages they wrote)
+            VirtualAlloc(
+                at as *const _,
+                GUEST_SPAN,
+                MEM_RESERVE | MEM_WRITE_WATCH,
+                PAGE_NOACCESS,
+            ) as *mut u8
         };
         #[cfg(unix)]
         let base = unsafe {
             let p = libc::mmap(
-                std::ptr::null_mut(),
+                at as *mut _,
                 GUEST_SPAN,
                 libc::PROT_NONE,
                 libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
                 -1,
                 0,
             );
-            if p == libc::MAP_FAILED { std::ptr::null_mut() } else { p as *mut u8 }
+            if p == libc::MAP_FAILED {
+                std::ptr::null_mut()
+            } else {
+                p as *mut u8
+            }
         };
-        assert!(!base.is_null(), "cannot reserve 4 GB of address space");
-        Memory { base }
+        base
+    }
+
+    /// The pages (guest addresses) written in [lo, hi) since the watch started, None where the
+    /// system does not tell (not Windows). The watch starts again.
+    pub fn written(&self, lo: u32, hi: u32) -> Option<Vec<u32>> {
+        const WRITE_WATCH_FLAG_RESET: u32 = 1;
+        self.watched(lo, hi, WRITE_WATCH_FLAG_RESET)
+    }
+
+    /// As `written`, the watch going on: the first write to a page after the watch starts is a
+    /// page fault, none when the pages told are written again before it does (`watch_again`).
+    pub fn written_so_far(&self, lo: u32, hi: u32) -> Option<Vec<u32>> {
+        self.watched(lo, hi, 0)
+    }
+
+    /// The watch over [lo, hi) starts again.
+    pub fn watch_again(&self, lo: u32, hi: u32) {
+        #[cfg(windows)]
+        unsafe {
+            windows_sys::Win32::System::Memory::ResetWriteWatch(
+                self.base.add(lo as usize) as _,
+                (hi - lo) as usize,
+            );
+        }
+        #[cfg(not(windows))]
+        let _ = (lo, hi);
+    }
+
+    fn watched(&self, lo: u32, hi: u32, flags: u32) -> Option<Vec<u32>> {
+        #[cfg(windows)]
+        unsafe {
+            use windows_sys::Win32::System::Memory::GetWriteWatch;
+            let n = ((hi - lo) as usize).div_ceil(0x1000);
+            let mut pages = vec![std::ptr::null_mut(); n];
+            let (mut count, mut gran) = (n, 0u32);
+            let r = GetWriteWatch(
+                flags,
+                self.base.add(lo as usize) as _,
+                (hi - lo) as usize,
+                pages.as_mut_ptr(),
+                &mut count,
+                &mut gran,
+            );
+            if r != 0 || gran != 0x1000 {
+                return None;
+            }
+            Some(
+                pages[..count]
+                    .iter()
+                    .map(|&p| (p as usize - self.base as usize) as u32)
+                    .collect(),
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (lo, hi, flags);
+            None
+        }
     }
 
     /// Make guest addresses [lo, hi) readable and writable.
@@ -154,6 +260,11 @@ impl Memory {
 /// trampoline the host enters guest code through.
 pub struct Dispatch {
     pub table: Vec<(u32, usize)>,
+    /// the same by address - `dense_base` (0: none): a lookup is one load
+    pub dense: Vec<usize>,
+    pub dense_base: u32,
+    /// `table`'s first function beyond `dense` (a DLL's)
+    pub far: usize,
     pub foreign_stub: usize,
     pub enter: extern "C" fn(*mut Cpu, *const u8),
     /// hooked functions (sorted): the host function and the recompiled original
@@ -171,12 +282,46 @@ fn die(msg: String) -> ! {
     std::process::exit(101)
 }
 
+impl Dispatch {
+    /// `dense` and `dense_base` for a (sorted) table: from its first function, at most
+    /// `DENSE_MAX` addresses (functions beyond, a DLL's say, are found by binary search).
+    pub fn dense(table: &[(u32, usize)]) -> (Vec<usize>, u32) {
+        const DENSE_MAX: u32 = 4 << 20;
+        let Some(&(base, _)) = table.first() else {
+            return (Vec::new(), 0);
+        };
+        let last = table.last().map_or(base, |e| e.0);
+        let n = (last - base + 1).min(DENSE_MAX);
+        let mut d = vec![0; n as usize];
+        for &(a, p) in table {
+            if a - base < n {
+                d[(a - base) as usize] = p;
+            }
+        }
+        (d, base)
+    }
+}
+
 /// The function to run for a guest address: a recompiled function, or the foreign stub,
 /// which passes the address on to `rt_foreign`.
 pub extern "C" fn rt_lookup(cpu: *mut Cpu, addr: u32) -> *const u8 {
     let d = DISPATCH.get().expect("dispatch table not set");
-    match d.table.binary_search_by_key(&addr, |e| e.0) {
-        Ok(k) => d.table[k].1 as *const u8,
+    if let Some(&p) = d.dense.get(addr.wrapping_sub(d.dense_base) as usize) {
+        if p != 0 {
+            return p as *const u8;
+        }
+    }
+    // the imports' thunks (Glide's 1.2 million calls a second come through pointers) lie
+    // between the EXE's functions and a DLL's, or above them all: no search
+    let far = &d.table[d.far..];
+    let found = if far.first().is_none_or(|f| addr < f.0) || far.last().is_some_and(|l| addr > l.0)
+    {
+        Err(0)
+    } else {
+        far.binary_search_by_key(&addr, |e| e.0)
+    };
+    match found {
+        Ok(k) => far[k].1 as *const u8,
         Err(_) => {
             unsafe { (*cpu).foreign = addr };
             d.foreign_stub as *const u8
@@ -188,25 +333,36 @@ pub extern "C" fn rt_lookup(cpu: *mut Cpu, addr: u32) -> *const u8 {
 /// at loop heads and calls `rt_yield`, so a thread spinning on a flag lets the others run.
 pub static POLL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// `BW_COUNT=<file>`: every function entry counts its calls (function address, counter);
-/// the platform layer writes them to the file every second.
-pub static COUNTS: std::sync::Mutex<Vec<(u32, &'static std::sync::atomic::AtomicU32)>> = std::sync::Mutex::new(Vec::new());
+/// `--count=<file>`: every function entry counts its calls (`counter`); the platform
+/// layer writes them to the file every second.
+static COUNTS: std::sync::Mutex<
+    std::collections::BTreeMap<u32, &'static std::sync::atomic::AtomicU32>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
-/// The call counter of the function at `addr` (made on first use).
-pub fn counter(addr: u32) -> &'static std::sync::atomic::AtomicU32 {
-    let mut c = COUNTS.lock().unwrap();
-    if let Some(&(_, n)) = c.iter().find(|e| e.0 == addr) {
-        return n;
-    }
-    let n = Box::leak(Box::new(std::sync::atomic::AtomicU32::new(0)));
-    c.push((addr, n));
-    n
+/// The call counter of the function at `entry` (made at its first use, never freed).
+pub fn counter(entry: u32) -> &'static std::sync::atomic::AtomicU32 {
+    COUNTS
+        .lock()
+        .unwrap()
+        .entry(entry)
+        .or_insert_with(|| Box::leak(Box::new(std::sync::atomic::AtomicU32::new(0))))
 }
 
-/// Where `BW_COUNT` writes the counts (None: functions do not count).
+/// Every counter: (entry, calls so far).
+pub fn counts() -> Vec<(u32, u32)> {
+    COUNTS
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(&a, c)| (a, c.load(std::sync::atomic::Ordering::Relaxed)))
+        .collect()
+}
+
+/// Where `--count` writes the counts (None: functions do not count).
 pub fn count_file() -> Option<&'static str> {
     static F: OnceLock<Option<String>> = OnceLock::new();
-    F.get_or_init(|| std::env::var("BW_COUNT").ok().filter(|v| !v.is_empty())).as_deref()
+    F.get_or_init(|| crate::config::env("COUNT").filter(|v| !v.is_empty()))
+        .as_deref()
 }
 
 static YIELD: OnceLock<fn()> = OnceLock::new();
@@ -222,11 +378,11 @@ pub extern "C" fn rt_yield(_cpu: *mut Cpu) {
     }
 }
 
-/// What a hooked function's recompiled entry calls.
-pub extern "C" fn rt_hook(cpu: *mut Cpu, addr: u32) {
+/// What a hooked function's recompiled entry calls, with the hook's index in `Dispatch::hooks`
+/// (a binary search by address cost at ~2 million hooked calls a second).
+pub extern "C" fn rt_hook(cpu: *mut Cpu, index: u32) {
     let d = DISPATCH.get().expect("dispatch table not set");
-    let k = d.hooks.binary_search_by_key(&addr, |e| e.0).expect("hook");
-    (d.hooks[k].1)(unsafe { &mut *cpu });
+    (d.hooks[index as usize].1)(unsafe { &mut *cpu });
 }
 
 /// Run the original of the hooked function at `addr`: like a call to it, its return address
@@ -271,7 +427,10 @@ fn event(cpu: &mut Cpu, e: Event) {
     match HANDLER.get() {
         Some(h) => h(cpu, e),
         None => match e {
-            Event::Foreign(a) => die(format!("call to unknown address {a:#x} (esp {:#x})", cpu.r[ESP])),
+            Event::Foreign(a) => die(format!(
+                "call to unknown address {a:#x} (esp {:#x})",
+                cpu.r[ESP]
+            )),
             Event::Trap(a, 0) => die(format!("division by zero at {a:#x}")),
             Event::Trap(a, _) => die(format!("int3/hlt/ud2 at {a:#x}")),
             Event::Unimpl(a) => die(format!("instruction at {a:#x} is not supported yet")),
@@ -296,23 +455,40 @@ pub extern "C" fn rt_trap(cpu: *mut Cpu, addr: u32, kind: u32) {
 
 pub extern "C" fn rt_cpuid(cpu: *mut Cpu) {
     let c = unsafe { &mut *cpu };
-    // a Pentium MMX (family 5) with FPU, TSC, CX8, CMOV and MMX (bit 23, `lift/mmx.rs`):
-    // binkw32 and QMixer take their MMX paths, and the EXE's Intel maths library (0x8a2610)
-    // its Pentium path, never the SSE one (family 6/15 only)
+    // a Pentium MMX with FPU, TSC, CX8 and CMOV; MMX (bit 23) unless turned off for a
+    // measurement (`config::set_cpuid_mmx`)
+    let mmx = if crate::config::cpuid_mmx() {
+        0x0080_0000
+    } else {
+        0
+    };
+    // `r` is eax ecx edx ebx: "GenuineIntel" is ebx edx ecx, the features are edx
     match c.r[EAX] {
-        0 => c.r[..4].copy_from_slice(&[1, 0x756e6547, 0x6c65746e, 0x49656e69]),
-        // BW_NO_MMX=1: without MMX (to compare the plain paths)
-        _ => {
-            static NO_MMX: OnceLock<bool> = OnceLock::new();
-            let mmx = if *NO_MMX.get_or_init(|| std::env::var_os("BW_NO_MMX").is_some()) { 0 } else { 0x0080_0000 };
-            c.r[..4].copy_from_slice(&[0x543, 0, 0, 0x0000_8111 | mmx]);
-        }
+        0 => c.r[..4].copy_from_slice(&[1, 0x6c65746e, 0x49656e69, 0x756e6547]),
+        _ => c.r[..4].copy_from_slice(&[0x543, 0, 0x0000_8111 | mmx, 0]),
     }
 }
 
-/// The time stamp counter: nanoseconds of the game's time (without the settings menu's pauses).
+/// The clock RDTSC reads, in ns (`set_rdtsc_clock`).
+static RDTSC_CLOCK: OnceLock<fn() -> u64> = OnceLock::new();
+
+/// RDTSC reads `clock` (ns) instead of the time since the first RDTSC: the host's guest clock,
+/// so a game timed by RDTSC stands still when the host stops the guest's clock (a menu over
+/// the game, a savestate). Set once, before the game runs.
+pub fn set_rdtsc_clock(clock: fn() -> u64) {
+    let _ = RDTSC_CLOCK.set(clock);
+}
+
+/// A counter at 1 GHz (ns): games divide it by their own measure (cycles over a Sleep).
 pub extern "C" fn rt_rdtsc(cpu: *mut Cpu) {
-    let t = crate::platform::kernel32::guest_elapsed().as_nanos() as u64;
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    let t = match RDTSC_CLOCK.get() {
+        Some(clock) => clock(),
+        None => START
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_nanos() as u64,
+    };
     let c = unsafe { &mut *cpu };
     c.r[EAX] = t as u32;
     c.r[EDX] = (t >> 32) as u32;
@@ -342,33 +518,16 @@ pub extern "C" fn rt_string(cpu: *mut Cpu, op: u32) {
             _ => (p as *mut u32).write_unaligned(v),
         }
     };
-    let step = if c.df != 0 { (size as u32).wrapping_neg() } else { size };
-    let mask = if size == 4 { u32::MAX } else { (1u32 << (8 * size)) - 1 };
-    // rep movs / rep stos forwards in one go, unless a copy overlaps so that it repeats what
-    // it wrote (destination inside the source)
-    let n = c.r[ECX];
-    if rep != 0 && c.df == 0 && (kind == 0 || kind == 1) && n != 0 {
-        let bytes = n.wrapping_mul(size);
-        let (s, d) = (c.r[ESI], c.r[EDI]);
-        if bytes / size == n && d.checked_add(bytes).is_some() && (kind == 1 || (s.checked_add(bytes).is_some() && (d <= s || d >= s + bytes))) {
-            unsafe {
-                let dp = m.add(d as usize);
-                if kind == 0 {
-                    std::ptr::copy(m.add(s as usize), dp, bytes as usize);
-                    c.r[ESI] = s + bytes;
-                } else if size == 1 {
-                    std::ptr::write_bytes(dp, c.r[EAX] as u8, bytes as usize);
-                } else {
-                    for i in 0..n as usize {
-                        wr(d + (i as u32) * size, c.r[EAX] & mask);
-                    }
-                }
-            }
-            c.r[EDI] = d + bytes;
-            c.r[ECX] = 0;
-            return;
-        }
-    }
+    let step = if c.df != 0 {
+        (size as u32).wrapping_neg()
+    } else {
+        size
+    };
+    let mask = if size == 4 {
+        u32::MAX
+    } else {
+        (1u32 << (8 * size)) - 1
+    };
     loop {
         if rep != 0 && c.r[ECX] == 0 {
             break;
@@ -516,7 +675,11 @@ pub fn f80_to_f64(b: &[u8; 10]) -> f64 {
     let sign = if se & 0x8000 != 0 { -1.0 } else { 1.0 };
     let exp = (se & 0x7fff) as i32;
     if exp == 0x7fff {
-        return if mant << 1 == 0 { sign * f64::INFINITY } else { f64::NAN };
+        return if mant << 1 == 0 {
+            sign * f64::INFINITY
+        } else {
+            f64::NAN
+        };
     }
     // value = mant * 2^(exp - 16383 - 63); u64 -> f64 rounds to nearest, which is all the
     // rounding needed outside the double's denormal range
@@ -549,51 +712,22 @@ pub fn f64_to_f80(v: f64) -> [u8; 10] {
 /// x87 operations that are rare or need libm; `op` is an `X87`.
 pub extern "C" fn rt_x87(cpu: *mut Cpu, op: u32, addr: u32) {
     let c = unsafe { &mut *cpu };
-    let Some(&op) = X87_OPS.get(op as usize) else { die(format!("rt_x87: unknown operation {op}")) };
+    let Some(&op) = X87_OPS.get(op as usize) else {
+        die(format!("rt_x87: unknown operation {op}"))
+    };
     let x = c.st(0);
     match op {
         X87::LoadF80 => {
-            let b: [u8; 10] = unsafe { std::slice::from_raw_parts(c.mem.add(addr as usize), 10) }.try_into().unwrap();
+            let b: [u8; 10] = unsafe { std::slice::from_raw_parts(c.mem.add(addr as usize), 10) }
+                .try_into()
+                .unwrap();
             c.fpush(f80_to_f64(&b));
         }
         X87::StoreF80 => {
             let b = f64_to_f80(x);
-            unsafe { std::slice::from_raw_parts_mut(c.mem.add(addr as usize), 10) }.copy_from_slice(&b);
+            unsafe { std::slice::from_raw_parts_mut(c.mem.add(addr as usize), 10) }
+                .copy_from_slice(&b);
             c.fpop();
-        }
-        X87::Fnstenv | X87::Fnsave => {
-            // 32-bit protected-mode layout: control, status (with TOP), tags, then the last
-            // instruction and operand pointers, which are not tracked (0). Tags are not
-            // tracked either: every register reads as valid.
-            let env = unsafe { std::slice::from_raw_parts_mut(c.mem.add(addr as usize), 28) };
-            env.fill(0);
-            env[0..2].copy_from_slice(&c.fcw.to_le_bytes());
-            let sw = (c.fsw & !0x3800) | ((c.top as u16 & 7) << 11);
-            env[4..6].copy_from_slice(&sw.to_le_bytes());
-            if matches!(op, X87::Fnsave) {
-                for k in 0..8 {
-                    let b = f64_to_f80(c.st(k));
-                    unsafe { std::slice::from_raw_parts_mut(c.mem.add((addr + 28 + 10 * k) as usize), 10) }.copy_from_slice(&b);
-                }
-                c.fcw = 0x37f;
-                c.fsw = 0;
-                c.top = 0;
-            } else {
-                c.fcw |= 0x3f;
-            }
-        }
-        X87::Fldenv | X87::Frstor => {
-            let env = unsafe { std::slice::from_raw_parts(c.mem.add(addr as usize), 28) };
-            c.fcw = u16::from_le_bytes([env[0], env[1]]);
-            let sw = u16::from_le_bytes([env[4], env[5]]);
-            c.fsw = sw & !0x3800;
-            c.top = ((sw >> 11) & 7) as u32;
-            if matches!(op, X87::Frstor) {
-                for k in 0..8 {
-                    let b: [u8; 10] = unsafe { std::slice::from_raw_parts(c.mem.add((addr + 28 + 10 * k) as usize), 10) }.try_into().unwrap();
-                    c.set_st(k, f80_to_f64(&b));
-                }
-            }
         }
         X87::Fxam => {
             // empty registers are not tracked: an empty one reads as what it last held
@@ -655,7 +789,11 @@ pub extern "C" fn rt_x87(cpu: *mut Cpu, op: u32, addr: u32) {
             };
             c.set_st(0, r);
             // the low three quotient bits go to C0 C3 C1; C2 = 0: the reduction is complete
-            let qb = if q.is_finite() { (q.abs() % 8.0) as u16 } else { 0 };
+            let qb = if q.is_finite() {
+                (q.abs() % 8.0) as u16
+            } else {
+                0
+            };
             let bit = |k: u16, cc: u16| if qb & k != 0 { cc } else { 0 };
             c.set_cc(bit(4, C0) | bit(2, C3) | bit(1, C1));
         }
@@ -668,6 +806,47 @@ pub extern "C" fn rt_x87(cpu: *mut Cpu, op: u32, addr: u32) {
                 let e = (f64_to_f80(x)[8] as i32 | ((f64_to_f80(x)[9] as i32 & 0x7f) << 8)) - 16383;
                 c.set_st(0, e as f64);
                 c.fpush(scale(x, -e as f64));
+            }
+        }
+        X87::Fnstenv | X87::Fnsave => {
+            // 32-bit protected-mode layout: control, status (with TOP), tags, then the last
+            // instruction and operand pointers, which are not tracked (0). Tags are not
+            // tracked either: every register reads as valid.
+            let env = unsafe { std::slice::from_raw_parts_mut(c.mem.add(addr as usize), 28) };
+            env.fill(0);
+            env[0..2].copy_from_slice(&c.fcw.to_le_bytes());
+            let sw = (c.fsw & !0x3800) | ((c.top as u16 & 7) << 11);
+            env[4..6].copy_from_slice(&sw.to_le_bytes());
+            if matches!(op, X87::Fnsave) {
+                for k in 0..8 {
+                    let b = f64_to_f80(c.st(k));
+                    unsafe {
+                        std::slice::from_raw_parts_mut(c.mem.add((addr + 28 + 10 * k) as usize), 10)
+                    }
+                    .copy_from_slice(&b);
+                }
+                c.fcw = 0x37f;
+                c.fsw = 0;
+                c.top = 0;
+            } else {
+                c.fcw |= 0x3f;
+            }
+        }
+        X87::Fldenv | X87::Frstor => {
+            let env = unsafe { std::slice::from_raw_parts(c.mem.add(addr as usize), 28) };
+            c.fcw = u16::from_le_bytes([env[0], env[1]]);
+            let sw = u16::from_le_bytes([env[4], env[5]]);
+            c.fsw = sw & !0x3800;
+            c.top = ((sw >> 11) & 7) as u32;
+            if matches!(op, X87::Frstor) {
+                for k in 0..8 {
+                    let b: [u8; 10] = unsafe {
+                        std::slice::from_raw_parts(c.mem.add((addr + 28 + 10 * k) as usize), 10)
+                    }
+                    .try_into()
+                    .unwrap();
+                    c.set_st(k, f80_to_f64(&b));
+                }
             }
         }
     }
@@ -692,7 +871,50 @@ pub enum FpuOp {
 /// truncating. The result is computed together with the sign of its rounding error, so
 /// rounding it again gives what the FPU gives in one step.
 pub extern "C" fn rt_fpu_round(op: u32, x: f64, y: f64, cw: u32) -> f64 {
-    let sign = |e: f64| if e > 0.0 { 1 } else if e < 0.0 { -1 } else { 0 };
+    // the caller may run with the SSE rounding set to truncate (`rt_mxcsr_rz`): our arithmetic
+    // here rounds to nearest
+    let old = mxcsr();
+    set_mxcsr(old & !0x6000);
+    let r = fpu_round(op, x, y, cw);
+    set_mxcsr(old);
+    r
+}
+
+/// The SSE control and status register.
+fn mxcsr() -> u32 {
+    let mut v = 0u32;
+    unsafe { std::arch::asm!("stmxcsr [{}]", in(reg) &mut v, options(nostack, preserves_flags)) };
+    v
+}
+
+fn set_mxcsr(v: u32) {
+    unsafe { std::arch::asm!("ldmxcsr [{}]", in(reg) &v, options(nostack, preserves_flags)) };
+}
+
+/// Generated code, before a straight run of x87 instructions under the control word 0xc7f
+/// (24 bits, truncating): SSE arithmetic truncates too, so a double result cut to 24 bits is
+/// what the FPU gives (truncating twice is truncating once). Returns the register as it was,
+/// for `rt_mxcsr_set` at the run's end.
+pub extern "C" fn rt_mxcsr_rz() -> u32 {
+    let old = mxcsr();
+    set_mxcsr(old | 0x6000);
+    old
+}
+
+pub extern "C" fn rt_mxcsr_set(v: u32) {
+    set_mxcsr(v);
+}
+
+fn fpu_round(op: u32, x: f64, y: f64, cw: u32) -> f64 {
+    let sign = |e: f64| {
+        if e > 0.0 {
+            1
+        } else if e < 0.0 {
+            -1
+        } else {
+            0
+        }
+    };
     let (s, err) = match op {
         o if o == FpuOp::Add as u32 || o == FpuOp::Sub as u32 => {
             let y = if o == FpuOp::Sub as u32 { -y } else { y };
@@ -731,7 +953,28 @@ pub extern "C" fn rt_fpu_round(op: u32, x: f64, y: f64, cw: u32) -> f64 {
             _ => s,
         };
     }
-    // 24 bits: the representable neighbours below and above the exact result
+    let r = round24(s, err, rc);
+    // a store beyond a float's range: as the FPU's masked overflow, infinity or the largest
+    // float by the rounding (truncating: the largest; SSE's conversion gives the same)
+    if op == FpuOp::Round as u32 && r.abs() > f32::MAX as f64 {
+        let toward_inf = match rc {
+            0 => true,
+            1 => r < 0.0,
+            2 => r > 0.0,
+            _ => false,
+        };
+        return if toward_inf {
+            r.signum() * f64::INFINITY
+        } else {
+            r.signum() * f32::MAX as f64
+        };
+    }
+    r
+}
+
+/// s + e (e a rounding error given by its sign) rounded to 24 bits by rounding control rc.
+fn round24(s: f64, err: i32, rc: u32) -> f64 {
+    // the representable neighbours below and above the exact result
     let lo = floor24(s, err);
     let hi = -floor24(-s, -err);
     if lo == hi {
@@ -748,12 +991,12 @@ pub extern "C" fn rt_fpu_round(op: u32, x: f64, y: f64, cw: u32) -> f64 {
             }
         }
         _ => {
-            let mid = (lo + hi) / 2.0;
+            let mid = lo / 2.0 + hi / 2.0; // (lo + hi) / 2 overflows near the largest doubles
             if s < mid || (s == mid && err < 0) {
                 lo
             } else if s > mid || err > 0 {
                 hi
-            } else if (lo as f32).to_bits() & 1 == 0 {
+            } else if even24(lo) {
                 lo // a tie: to even
             } else {
                 hi
@@ -762,14 +1005,41 @@ pub extern "C" fn rt_fpu_round(op: u32, x: f64, y: f64, cw: u32) -> f64 {
     }
 }
 
+/// Whether a 24-bit number's last bit is 0. The FPU's exponent is wider than a float's: the
+/// bit of the number itself, not of it as a float (beyond a float's range that was infinity,
+/// "even", and a tie went the wrong way).
+fn even24(v: f64) -> bool {
+    let b = v.to_bits() & (u64::MAX >> 1);
+    if b >= 1 << 52 {
+        // a normal double: 52 bits after the point, the 24-bit number's last is bit 29
+        b >> 29 & 1 == 0
+    } else {
+        // a subnormal double: by its unit (`floor24`)
+        let unit = f64::from_bits(1);
+        let k = (v.abs() / unit) as u64;
+        let top = 64 - k.leading_zeros();
+        top <= 24 || k >> (top - 24) & 1 == 0
+    }
+}
+
 /// The largest 24-bit float <= s + e, where e is a rounding error smaller than half an ulp
 /// of s, given only by its sign.
 fn floor24(s: f64, err: i32) -> f64 {
     let floor = |v: f64| {
         let exp = ((v.to_bits() >> 52) & 0x7ff) as i64 - 1023;
-        let unit = f64::from_bits(((exp - 23 + 1023).max(1) as u64) << 52);
+        // 2^(exp - 23); below 2^-1022 a subnormal
+        let e = (exp - 23).max(-1074);
+        let unit = if e >= -1022 {
+            f64::from_bits(((e + 1023) as u64) << 52)
+        } else {
+            f64::from_bits(1 << (e + 1074))
+        };
         (v / unit).floor() * unit
     };
     // s itself representable but the exact value just below it: the 24-bit float below s
-    if floor(s) == s && err < 0 { floor(s.next_down()) } else { floor(s) }
+    if floor(s) == s && err < 0 {
+        floor(s.next_down())
+    } else {
+        floor(s)
+    }
 }

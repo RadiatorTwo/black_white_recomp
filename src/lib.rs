@@ -4,6 +4,7 @@
 //! lifted to Cranelift IR and compiled to host code; game pointers stay 32-bit in a 4 GB
 //! guest address space.
 
+pub mod config;
 pub mod discover;
 pub mod game;
 pub mod image;

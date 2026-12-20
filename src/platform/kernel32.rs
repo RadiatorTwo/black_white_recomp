@@ -703,6 +703,7 @@ fn create_thread(c: &mut Cpu) -> u32 {
                 }
             }
             let mut tc = super::new_thread_cpu();
+            super::GUEST_START.set(start);
             let r = guest_call(&mut tc, start, &[param]);
             let code = if tc.stop != 0 { EXIT_CODE.get() } else { r };
             let mut g = objects();

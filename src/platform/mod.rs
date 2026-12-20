@@ -62,6 +62,19 @@ const RET_MAGIC: u32 = 0x7ffe_0000;
 
 static MEM: OnceLock<Memory> = OnceLock::new();
 
+/// Reserve the guest memory, at `rt::FIXED_BASE` if it is free: done before the game is
+/// compiled (the code then takes the base as a constant, `lift::FIXED_BASE`: no register
+/// holds it, each access has it in its displacement), and early, before other allocations
+/// may take the place. Again is harmless.
+pub fn reserve_memory() {
+    let m = MEM.get_or_init(Memory::reserve_fixed);
+    if m.base as usize == rt::FIXED_BASE {
+        crate::lift::FIXED_BASE.store(m.base as u64, Ordering::Relaxed);
+    } else {
+        log!("guest memory at {:#x}, not {:#x}: its base is read at run time", m.base as usize, rt::FIXED_BASE);
+    }
+}
+
 /// Guest memory.
 pub fn mem() -> &'static Memory {
     MEM.get().expect("guest memory not set up")
@@ -273,6 +286,67 @@ struct Thunk {
 
 static THUNKS: Mutex<Vec<Thunk>> = Mutex::new(Vec::new());
 
+thread_local! {
+    /// This thread's copy of the thunks' functions (function, argument slots, quick): read
+    /// without the lock; thunks are only ever added, so a copy is refreshed when it is short.
+    static KNOWN: std::cell::RefCell<Vec<(ImpFn, i32, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Thunk `k`'s function, argument slots and whether it is quick (`is_quick`), from this
+/// thread's copy. None for a stub (its first call is logged by the slow way) or no function.
+fn known_thunk(k: usize) -> Option<(ImpFn, i32, bool)> {
+    KNOWN.with_borrow_mut(|known| {
+        if k >= known.len() {
+            *known = lock(&THUNKS)
+                .iter()
+                .map(|t| match t.f {
+                    Some(f) if !t.stub => (f, t.nargs, is_quick(&t.name)),
+                    _ => (ret0 as ImpFn, -2, false),
+                })
+                .collect();
+        }
+        known.get(k).copied().filter(|e| e.1 != -2)
+    })
+}
+
+/// Imports that never wait for another guest thread (no Sleep, no wait for an object or a
+/// critical section, no pacing): they keep the turn while they run.
+fn is_quick(name: &str) -> bool {
+    if let Some(m) = name.strip_prefix("IDirect3DDevice7::") {
+        return m != "Load"; // a copy between surfaces, kept as the others for safety
+    }
+    if let Some(m) = name.strip_prefix("IDirectDrawSurface7::") {
+        // Flip paces the pictures (sleeps); Blt may wait for a flip in Direct3D's sense
+        return !matches!(m, "Flip" | "Blt" | "BltFast");
+    }
+    matches!(
+        name,
+        "GetTickCount"
+            | "timeGetTime"
+            | "QueryPerformanceCounter"
+            | "QueryPerformanceFrequency"
+            | "GetCurrentThreadId"
+            | "GetCurrentThread"
+            | "GetCurrentProcess"
+            | "GetCurrentProcessId"
+            | "TlsGetValue"
+            | "TlsSetValue"
+            | "GetLastError"
+            | "SetLastError"
+            | "InterlockedIncrement"
+            | "InterlockedDecrement"
+            | "InterlockedExchange"
+            | "InterlockedCompareExchange"
+            | "InterlockedExchangeAdd"
+            | "LeaveCriticalSection"
+            | "GetAsyncKeyState"
+            | "GetKeyState"
+            | "GetCursorPos"
+            | "IsBadReadPtr"
+            | "IsBadWritePtr"
+    )
+}
+
 /// The name of thunk `k` (for the profiler).
 pub fn thunk_name(k: usize) -> String {
     lock(&THUNKS).get(k).map_or_else(|| "?".into(), |t| t.name.clone())
@@ -332,14 +406,51 @@ pub fn com_new(methods: &'static [Import], extra: u32) -> u32 {
 
 // ---- guest threads take turns ------------------------------------------------------------------
 
-/// Only one thread runs guest code at a time (a fair ticket lock): the game's threads race when
-/// they truly run in parallel. Host code (imports) runs without the turn.
+/// Only one thread runs guest code at a time: the game's threads race when they truly run in
+/// parallel. Host code (imports) runs without the turn, except quick ones (`is_quick`).
+/// Waiters get it in the order they came; a thread that gave it up at a loop head only because
+/// its slice ran out (`polite`) comes after all others (from recomp_kit, without priorities).
 struct Turn {
-    tickets: Mutex<(u64, u64)>,
+    state: Mutex<TurnState>,
     cv: Condvar,
 }
 
-static TURN: Turn = Turn { tickets: Mutex::new((0, 0)), cv: Condvar::new() };
+struct TurnState {
+    held: bool,
+    next: u64,
+    /// (ticket, polite)
+    waiting: Vec<(u64, bool)>,
+}
+
+impl TurnState {
+    /// The ticket of the waiter that gets the turn next.
+    fn first(&self) -> Option<u64> {
+        self.waiting.iter().max_by_key(|w| (!w.1, std::cmp::Reverse(w.0))).map(|w| w.0)
+    }
+}
+
+static TURN: Turn = Turn { state: Mutex::new(TurnState { held: false, next: 0, waiting: Vec::new() }), cv: Condvar::new() };
+
+/// How long a thread keeps the turn at loop heads while another waits. Handing it over at
+/// every loop head made the game thread wait each time for the OS to wake the other thread
+/// (B&W: ~13% of the game thread in RtlWaitOnAddress, while the others ran under 1%).
+const SLICE: std::time::Duration = std::time::Duration::from_micros(500);
+
+/// The processor's time stamp counter (loop heads ask for the time: Instant::now cost).
+fn tsc() -> u64 {
+    unsafe { std::arch::x86_64::_rdtsc() }
+}
+
+/// SLICE in `tsc` ticks (measured once).
+fn slice_ticks() -> u64 {
+    static T: OnceLock<u64> = OnceLock::new();
+    *T.get_or_init(|| {
+        let (t0, c0) = (std::time::Instant::now(), tsc());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let (dt, dc) = (t0.elapsed(), tsc() - c0);
+        (dc as f64 * SLICE.as_secs_f64() / dt.as_secs_f64()) as u64
+    })
+}
 
 /// While set, the thread holding the turn keeps it, also in imports: no other guest thread
 /// runs (an extra picture between the game's steps, `fps.rs`, is undone afterwards and must
@@ -351,20 +462,45 @@ thread_local! {
     pub static LAST_ERROR: Cell<u32> = const { Cell::new(0) };
 }
 
+thread_local! {
+    /// The guest thread's start address (0: the game's main thread), and since when it holds
+    /// the turn (`BW_SAMPLE`: the turn's time per thread).
+    pub static GUEST_START: Cell<u32> = const { Cell::new(0) };
+    /// When this thread took the turn (`tsc`; its slice), and (`BW_SAMPLE`) as an Instant.
+    static TAKEN: Cell<u64> = const { Cell::new(0) };
+    static TAKEN_AT: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+}
+
+/// `BW_SAMPLE`: how long each guest thread (by its start address) held the turn.
+pub static HELD_TIME: Mutex<BTreeMap<u32, std::time::Duration>> = Mutex::new(BTreeMap::new());
+
 fn turn_take() {
     if HELD.get() {
         return;
     }
-    let mut t = lock(&TURN.tickets);
-    let me = t.0;
-    t.0 += 1;
-    while t.1 != me {
-        // the running thread hands over at its next loop head
-        rt::POLL.store(1, Ordering::Relaxed);
-        t = TURN.cv.wait(t).unwrap_or_else(|e| e.into_inner());
+    turn_take_as(false);
+}
+
+fn turn_take_as(polite: bool) {
+    let mut t = lock(&TURN.state);
+    let me = t.next;
+    t.next += 1;
+    t.waiting.push((me, polite));
+    while t.held || t.first() != Some(me) {
+        // the running thread hands over at its next loop head; it stops looking while its
+        // slice lasts (`turn_yield`), so the waiters ask again now and then
+        rt::POLL.store(1, Ordering::SeqCst);
+        t = TURN.cv.wait_timeout(t, SLICE / 2).unwrap_or_else(|e| e.into_inner()).0;
     }
-    rt::POLL.store((t.0 != t.1 + 1) as u32, Ordering::Relaxed);
+    t.waiting.retain(|w| w.0 != me);
+    t.held = true;
+    rt::POLL.store(!t.waiting.is_empty() as u32, Ordering::Relaxed);
+    drop(t);
     HELD.set(true);
+    TAKEN.set(tsc());
+    if sample::on() {
+        TAKEN_AT.set(Some(std::time::Instant::now()));
+    }
 }
 
 fn turn_give() {
@@ -372,18 +508,36 @@ fn turn_give() {
         return;
     }
     HELD.set(false);
-    let mut t = lock(&TURN.tickets);
-    t.1 += 1;
-    rt::POLL.store((t.0 != t.1) as u32, Ordering::Relaxed);
+    if let Some(t0) = TAKEN_AT.take() {
+        *lock(&HELD_TIME).entry(GUEST_START.get()).or_default() += t0.elapsed();
+    }
+    let mut t = lock(&TURN.state);
+    t.held = false;
+    let waiting = !t.waiting.is_empty();
+    rt::POLL.store(waiting as u32, Ordering::Relaxed);
     drop(t);
-    TURN.cv.notify_all();
+    if waiting {
+        TURN.cv.notify_all();
+    }
 }
 
-/// At a loop head with another thread waiting: let it run first.
+/// At a loop head with another thread waiting: let it run after this thread's slice (handing
+/// over at once each time made the game thread wait for the other's wake-up again and again).
 fn turn_yield() {
-    if HELD.get() && !EXCLUSIVE.load(Ordering::Relaxed) {
-        turn_give();
-        turn_take();
+    if !HELD.get() || EXCLUSIVE.load(Ordering::Relaxed) {
+        return;
+    }
+    if tsc().wrapping_sub(TAKEN.get()) >= slice_ticks() {
+        let waiting = !lock(&TURN.state).waiting.is_empty();
+        if waiting {
+            turn_give();
+            turn_take_as(true);
+        } else {
+            rt::POLL.store(0, Ordering::SeqCst);
+        }
+    } else {
+        // loop heads stop calling here until a waiter asks again (its wait times out)
+        rt::POLL.store(0, Ordering::SeqCst);
     }
 }
 
@@ -458,6 +612,26 @@ fn on_event(c: &mut Cpu, e: Event) {
     match e {
         Event::Foreign(a) if (THUNK_LO..THUNK_LO + 4 * THUNK_N).contains(&a) => {
             let k = ((a - THUNK_LO) / 4) as usize;
+            if !trace_api() && !prof() {
+                // the usual way: the thread's own copy of the table, no lock
+                if let Some((f, nargs, quick)) = known_thunk(k) {
+                    LAST_CALL.store(mem().rd32(c.r[ESP]), Ordering::Relaxed);
+                    // a quick import never waits for another guest thread: it keeps the turn
+                    // (hundreds of thousands of calls a second: SetRenderState, draws, clocks)
+                    if !quick {
+                        turn_give();
+                    }
+                    sample::IN_IMPORT.store(k + 1, Ordering::Relaxed);
+                    let r = f(c);
+                    sample::IN_IMPORT.store(0, Ordering::Relaxed);
+                    if !quick {
+                        turn_take();
+                    }
+                    c.r[EAX] = r;
+                    c.r[ESP] += 4 + 4 * nargs.max(0) as u32;
+                    return;
+                }
+            }
             let (f, nargs) = {
                 let t = lock(&THUNKS);
                 let Some(th) = t.get(k) else { fatal(c, &format!("call to unused thunk {a:#x}")) };
@@ -918,7 +1092,7 @@ pub fn run_game(game: &crate::game::Game, game_dir: PathBuf) -> u32 {
     let _ = TITLE.set(game.title);
     let game_dir = game.title.root(&game_dir);
     let _ = GAME_DIR.set(game_dir);
-    let _ = MEM.set(Memory::reserve());
+    reserve_memory();
     let m = mem();
     m.map(TIB, TIB + 0x1000);
     m.map(STACK_LO, STACK_HI);
@@ -934,14 +1108,19 @@ pub fn run_game(game: &crate::game::Game, game_dir: PathBuf) -> u32 {
 
     rt::set_handler(on_event);
     rt::set_yield(turn_yield);
+    // RDTSC reads the game's clock (stands still while the settings menu is open)
+    rt::set_rdtsc_clock(|| kernel32::guest_elapsed().as_nanos() as u64);
     catch_faults();
     sample::start();
     if std::env::var_os("BW_WATCH").is_some() {
         // where the game is, every 2 s (for hangs)
         std::thread::spawn(|| loop {
             std::thread::sleep(std::time::Duration::from_secs(2));
-            let t = *lock(&TURN.tickets);
-            log!("watch: last import call returned to {:#x}, turn {}/{}, poll {}", LAST_CALL.load(Ordering::Relaxed), t.1, t.0, rt::POLL.load(Ordering::Relaxed));
+            let (held, waiting) = {
+                let t = lock(&TURN.state);
+                (t.held, t.waiting.len())
+            };
+            log!("watch: last import call returned to {:#x}, turn held {held}, {waiting} waiting, poll {}", LAST_CALL.load(Ordering::Relaxed), rt::POLL.load(Ordering::Relaxed));
         });
     }
     if let Some(path) = rt::count_file() {
@@ -949,11 +1128,14 @@ pub fn run_game(game: &crate::game::Game, game_dir: PathBuf) -> u32 {
         std::thread::spawn(move || {
             use std::io::Write;
             let mut out = std::io::BufWriter::new(std::fs::File::create(path).expect("BW_COUNT file"));
+            let mut before: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
             for sec in 1.. {
                 std::thread::sleep(std::time::Duration::from_secs(1));
-                let mut counts: Vec<(u32, u32)> = lock(&rt::COUNTS).iter().map(|&(a, n)| (a, n.swap(0, Ordering::Relaxed))).collect();
+                // the counters run on: the calls of this second are the difference
+                let mut counts = rt::counts();
                 counts.sort_unstable();
-                for (a, n) in counts {
+                for (a, total) in counts {
+                    let n = total.wrapping_sub(before.insert(a, total).unwrap_or(0));
                     if n != 0 {
                         let name = crate::image::symbols().get(&a).map_or("", |n| n.as_str());
                         let _ = writeln!(out, "{sec} {a:x} {n} {name}");
@@ -983,7 +1165,7 @@ pub fn run_game(game: &crate::game::Game, game_dir: PathBuf) -> u32 {
 /// have been compiled. Returns what `call` returns.
 pub fn run_library(img: &Image, path: &'static str, dir: PathBuf, call: impl FnOnce(&mut Cpu, &Module) -> u32) -> u32 {
     let _ = GAME_DIR.set(dir);
-    let _ = MEM.set(Memory::reserve());
+    reserve_memory();
     let m = mem();
     m.map(TIB, TIB + 0x1000);
     m.map(STACK_LO, STACK_HI);
@@ -994,6 +1176,8 @@ pub fn run_library(img: &Image, path: &'static str, dir: PathBuf, call: impl FnO
     load_image(img);
     rt::set_handler(on_event);
     rt::set_yield(turn_yield);
+    // RDTSC reads the game's clock (stands still while the settings menu is open)
+    rt::set_rdtsc_clock(|| kernel32::guest_elapsed().as_nanos() as u64);
     catch_faults();
     let mut c = Cpu::new(m);
     c.fs_base = TIB;

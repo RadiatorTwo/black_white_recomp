@@ -83,11 +83,23 @@ game's DLLs IFC22, LHLogR, LHaudiodllR, LHMultiplayerR, LHDialogLib, wearasr, bi
 - `src/game.rs`: loads `runblack.exe` and the DLLs (`DLLS`: each at its own base, moved by
   its relocations) as one image; seeds are the entries and the DLLs' exports. `SELFMOD` is
   marked as code (see below).
-- Core from rustschweine (2026-11-04), unchanged except names: `image.rs`, `discover.rs`,
-  `lift.rs` + `lift/x87.rs`, `rt.rs`, `jit.rs`, `smc.rs`; see rustschweine's CLAUDE.md for how
-  they work. `ResId::from_guest` (needs guest memory) is left out until the platform layer
-  comes. `BW_COUNT=<file>`: functions count their calls. `jit::Stats::incomplete` lists the
-  functions with unsupported instructions.
+- Core: `image.rs`, `discover.rs` from rustschweine (2026-11-04, with B&W's discovery fixes
+  below); `lift.rs`, `lift/x87.rs`, `lift/mmx.rs`, `rt.rs`, `jit.rs`, `smc.rs`, `config.rs` from
+  recomp_kit (2026-12-21, its speed work: guest memory at `rt::FIXED_BASE` (base a constant,
+  `platform::reserve_memory` before compiling, in the cache key), hook index in the stub,
+  dense `rt_lookup`, small functions inlined, flags only where read, rep movs/stos as loops,
+  x87 registers cached, control word as a variable, 24-bit rounding inline, versions for
+  0xc7f/0x07f/usual control words; see recomp_kit's GUIDE 8a and LESSONS). B&W's own in
+  them: 16-bit `mul`/`imul r16` and `shld`/`shrd r16` (QMixer, `tests/word.rs`); leaf
+  functions without loops up to 40 instructions are inlined too (`INLINE_LEAF_MAX`, the C
+  runtime's `_ftol` 0x7a1400; an unsupported instruction in it stays the callee's
+  `rt_unimpl` call). `config::env("X")` reads `BW_X` (or `--x`): `BW_COUNT=<file>` (calls per
+  function and second), `BW_NO_MMX`, `BW_FLAGS_ALL`, `BW_NO_INLINE`, `BW_NO_LEAF_INLINE`,
+  `BW_DUMP=<hex>` (a function's machine code with guest addresses; no code cache),
+  `BW_DUMP_CLIF`. A switch read at lifting time is not in the cache key: delete
+  `compiled.bin` between A/B runs. `jit::Stats::incomplete` lists the functions with
+  unsupported instructions. Tests from the kit: `inline`, `string`, `flags_live`,
+  `x87_cache`, `x87_fall`, `x87_loops`, `eflags`, `cpuid`, `write_watch`, `rdtsc`, `alias`.
 - `src/platform/` (from rustschweine, 2026-11-04) and `src/main.rs`: see below.
 - Start window (2026-12-13, `src/splash.rs`, from recomp_kit's win32 crate, Windows only): a
   release build has no console (`windows_subsystem`); a small Win32 window shows what happens
@@ -107,8 +119,10 @@ game's DLLs IFC22, LHLogR, LHaudiodllR, LHMultiplayerR, LHDialogLib, wearasr, bi
 lifter lacks, none on a path that runs:
 - MMX is lifted (`lift/mmx.rs` from recomp_kit 2026-12-13, all of MMX plus SSE's integer
   instructions on MMX registers, `tests/mmx.rs` against the host CPU) and `rt_cpuid` reports
-  a Pentium MMX (family 5, bit 23): binkw32 and QMixer take their MMX paths (the Bink videos
-  decode with them). The EXE uses no MMX itself (its `test ..., 800000h` are object flags).
+  a Pentium MMX (family 5, edx bit 23): binkw32 and QMixer take their MMX paths. Until
+  2026-12-20 `rt_cpuid` wrote the registers in the wrong order (`Cpu::r` is eax, ecx, edx,
+  ebx): the feature bits went to ebx, so no code ever saw MMX (fixed with the kit's core,
+  `tests/cpuid.rs`). The EXE uses no MMX itself (its `test ..., 800000h` are object flags).
   QMixer's plain mixing also has 16-bit `imul r16` / `mul r16` and `shld`/`shrd r16`
   (lifted, `tests/word.rs`).
 - The EXE (0x7a1400-0x7aca00 and 0x8a25d0-0x8a30a0): SSE, plus `fcmovnb` and
@@ -202,10 +216,13 @@ no own settings). Env variables are `BW_*` (`BW_TRACE_API=1`, `BW_TRACE_REG=1`, 
   hid 0x6f97b0 (crash after "Skip straight to the Creature select"). 34,048 functions.
   `examples/functions --list` prints every function's start and end, to compare versions.
 
-Test path (2026-12-13): `BW_INPUT="12000:text@Test 14000:Enter 30000:Enter 34000:Enter
-40000:Enter 58000:move@261,280 60000:click@261,280 62000:move@250,414 63000:click@250,414"`
-(name, intro skipped, "Skip straight to the Creature select", OK; the frame is 800x600, the
-window and BW_SHOT pictures 1280x960). Scripted keys also send the WM_CHAR a real key brings:
+Test path (2026-12-21, the Test profile has a saved game): `BW_WINDOW=800x600
+BW_INPUT="12000:text@Test 14000:Enter 30000:Enter 34000:Enter 40000:Enter 58000:move@400,180
+60000:click@400,180"` (name, intro skipped, the main menu's first button "Spiel fortsetzen";
+in the world by ~75 s). Click positions are the game's screen pixels: with BW_WINDOW the
+screen is that size. Without the save (a new profile), the old path: `58000:move@261,280
+60000:click@261,280 62000:move@250,414 63000:click@250,414` ("Skip straight to the Creature
+select", OK). Scripted keys also send the WM_CHAR a real key brings:
 the name entry takes Enter only as WM_CHAR 13. Saving the snapshot needs GetDateFormatW.
 "Start the game normally" (OK only) plays the intro scene of the world.
 
@@ -345,6 +362,30 @@ event handling panicked ("RefCell already borrowed", `start_size` even pumps). `
 and screen, not saved); `BW_WINDOW=<w>x<h>` also stands for the chosen size (the game's
 screen) in tests. `Gl::hold` shows a copy of Direct3D's picture
 (the game draws the next one into the same texture at once: the menu showed it black).
+
+Speed (2026-12-21; the world at 800x600, VSync off, Max FPS unlimited: ~69 -> ~136 fps):
+- Measure with `BW_SAMPLE=1` (or `deep`: imports and our code by our function from the PDB,
+  ntdll by export name; `insn`: the hottest guest instructions; `deep,insn` both): every 2 s
+  pictures a second, Direct3D draws and GL batches a picture, the turn's time per guest
+  thread (by start address), the top 25. The CONTEXT for GetThreadContext must be 16-byte
+  aligned (it never sampled before: error 998). The world's rate depends much on what the
+  camera shows (the landscape function 0x874aa0 13-25%): runs differ by 10% and more; A/B
+  only with alternating runs, and small gains are not visible in fps.
+- The turn (`platform/mod.rs`, from the kit without priorities): the holder keeps it for a
+  slice (0.5 ms, TSC) at loop heads with POLL cleared; waiters wait with a timeout of half a
+  slice; one that gave it up for its slice comes after the others. The fair ticket lock
+  before made the game thread wait for the OS to wake a sound thread that ran <1%: ~13% of
+  its time in RtlWaitOnAddress (~98 -> ~119 fps).
+- Quick imports keep the turn (`is_quick`: Direct3D device calls, surface calls but Flip and
+  Blt, clocks, TLS, Interlocked*, LeaveCriticalSection, ...; never one that waits for another
+  guest thread), and each thread has its own copy of the thunk table (`known_thunk`).
+- Direct3D draws (`d3d.rs`): the vertex buffer is a ring written with glBufferSubData (a new
+  buffer each batch before), the batch's vertices and a draw's indices and vertices in kept
+  buffers (no allocation a draw), textures looked up by a Fibonacci hash. ~310 draws make
+  ~220 GL batches a picture in the world, almost all ended by a texture change (bindless
+  textures or arrays would join them). The front end's recording for pictures between
+  (`menu_step`, `RECORD_MENU`) is off: B&W never draws them, it cost every picture.
+- `lto = "thin"` in the release profile.
 
 Tools: `examples/dis.rs <folder> <addr|all>` (an address inside a function shows that
 function), `examples/linear.rs <folder> <addr> [bytes]` (straight-line disassembly),

@@ -507,16 +507,30 @@ fn dev_get_texture(c: &mut Cpu) -> u32 {
 /// DrawPrimitive(type, FVF, vertices, count, flags)
 fn dev_draw_primitive(c: &mut Cpu) -> u32 {
     let (kind, fvf, verts, n) = (arg(c, 1), arg(c, 2), arg(c, 3), arg(c, 4));
-    draw(kind, fvf, verts, n, &(0..n).collect::<Vec<_>>());
+    SEQ.with_borrow_mut(|seq| {
+        seq.clear();
+        seq.extend(0..n);
+        draw(kind, fvf, verts, n, seq);
+    });
     OK
+}
+
+thread_local! {
+    /// The index list of a draw (kept: no allocation a draw).
+    static SEQ: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// A draw's vertices in drawing order (kept: no allocation a draw).
+    static DRAW_VS: std::cell::RefCell<Vec<Vertex>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// DrawIndexedPrimitive(type, FVF, vertices, vertex count, 16-bit indices, index count, flags)
 fn dev_draw_indexed_primitive(c: &mut Cpu) -> u32 {
     let (kind, fvf, verts, n, idx, ni) = (arg(c, 1), arg(c, 2), arg(c, 3), arg(c, 4), arg(c, 5), arg(c, 6));
     let m = mem();
-    let seq: Vec<u32> = (0..ni).map(|k| m.rd16(idx + 2 * k) as u32).filter(|&i| i < n).collect();
-    draw(kind, fvf, verts, n, &seq);
+    SEQ.with_borrow_mut(|seq| {
+        seq.clear();
+        seq.extend((0..ni).map(|k| m.rd16(idx + 2 * k) as u32).filter(|&i| i < n));
+        draw(kind, fvf, verts, n, seq);
+    });
     OK
 }
 
@@ -965,7 +979,7 @@ struct Render {
     u: Uniforms,
     vao: glow::VertexArray,
     vbo: glow::Buffer,
-    textures: HashMap<u32, Tex>,
+    textures: HashMap<u32, Tex, AddrHash>,
     /// sources of DirectDraw blits drawn by GL (`blit`), by surface and colour key
     blits: HashMap<(u32, Option<(u32, u32)>), Tex>,
     /// the program and state GL is set up for (`apply`), and whether the framebuffer is bound:
@@ -975,7 +989,14 @@ struct Render {
     cache: Cache,
     /// draws not sent to GL yet: consecutive ones with the same state are drawn as one
     /// (a mission picture has ~1500 small ones)
-    batch: Option<(Pipe, Vec<Vertex>)>,
+    batch: Option<Pipe>,
+    /// the waiting draws' vertices (kept: no allocation a batch)
+    batch_verts: Vec<Vertex>,
+    /// `vbo` as a ring: its size in bytes and where the next batch goes. Each batch is written
+    /// behind the last with glBufferSubData; only a full ring is given new storage (a new
+    /// buffer every batch made the driver allocate ~200 times a picture)
+    vbo_size: usize,
+    vbo_at: usize,
     /// the front end's picture being drawn, and the last one (`menu_step`)
     rec: Option<Rec>,
     menu: Option<Rec>,
@@ -1108,6 +1129,30 @@ fn moves(prev: &Rec, cur: &Rec) -> Vec<Option<From>> {
         .collect()
 }
 
+/// A hash for guest addresses (looked up at every draw): Fibonacci hashing instead of SipHash.
+#[derive(Default)]
+struct AddrHasher(u64);
+
+impl std::hash::Hasher for AddrHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(8) ^ b as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+    }
+    fn write_u32(&mut self, v: u32) {
+        self.0 = (self.0 ^ v as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
+type AddrHash = std::hash::BuildHasherDefault<AddrHasher>;
+
+/// Whether the front end's pictures are recorded for pictures between its steps
+/// (`menu_step`, `menu_between`): not used by Black & White.
+const RECORD_MENU: bool = false;
+
 /// The state a draw depends on: drawn together when equal.
 #[derive(Clone, Copy, PartialEq)]
 struct Pipe {
@@ -1206,6 +1251,13 @@ pub fn blit(dst: u32, src: u32, dr: [i32; 4], sr: [i32; 4], key: Option<(u32, u3
 /// can be drawn (`menu_between`): it is whole (also when nothing moved, for an even rate).
 pub fn menu_step() -> bool {
     finish();
+    // Black & White never draws pictures between (`ddraw::vertical_blank` is only called
+    // without them): no recording, which copied every draw's vertices each picture and
+    // compared two pictures' draws at every flip, in the world too (from rustschweine's front
+    // end, Hogs of War)
+    if !RECORD_MENU {
+        return false;
+    }
     RENDER.with_borrow_mut(|r| {
         let Some(r) = r else { return false };
         let cur = r.rec.replace(Rec::default()).filter(|c| !c.broken);
@@ -1447,12 +1499,15 @@ impl Render {
                 u,
                 vao,
                 vbo,
-                textures: HashMap::new(),
+                textures: HashMap::default(),
                 blits: HashMap::new(),
                 applied: None,
                 bound: false,
                 cache: Cache::default(),
                 batch: None,
+                batch_verts: Vec::with_capacity(1 << 14),
+                vbo_size: 0,
+                vbo_at: 0,
                 rec: None,
                 menu: None,
                 from: Vec::new(),
@@ -1790,13 +1845,11 @@ impl Render {
 
     /// Queue vertices to draw with `pipe`: they join the waiting ones when its state is theirs.
     fn queue(&mut self, gl: &glow::Context, pipe: Pipe, verts: &[Vertex]) {
-        match &mut self.batch {
-            Some((p, v)) if *p == pipe => v.extend_from_slice(verts),
-            _ => {
-                self.flush_batch(gl);
-                self.batch = Some((pipe, verts.to_vec()));
-            }
+        if self.batch != Some(pipe) {
+            self.flush_batch(gl);
+            self.batch = Some(pipe);
         }
+        self.batch_verts.extend_from_slice(verts);
     }
 
     /// Queue a draw: it joins the waiting ones when its state is theirs.
@@ -1867,17 +1920,33 @@ impl Render {
 
     /// Draw the waiting draws.
     fn flush_batch(&mut self, gl: &glow::Context) {
-        let Some((pipe, verts)) = self.batch.take() else { return };
+        let Some(pipe) = self.batch.take() else { return };
+        if self.batch_verts.is_empty() {
+            return;
+        }
+        super::sample::BATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let u = self.u;
         self.apply(gl, self.prog, &u, &pipe);
+        let verts = &self.batch_verts;
+        let len = size_of_val(&verts[..]);
         unsafe {
             gl.bind_vertex_array(Some(self.vao));
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
-            let bytes = std::slice::from_raw_parts(verts.as_ptr() as *const u8, size_of_val(&verts[..]));
-            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes, glow::STREAM_DRAW);
-            gl.draw_arrays(pipe.mode, 0, verts.len() as i32);
+            if self.vbo_at + len > self.vbo_size {
+                // the ring is full: new storage (the driver keeps the old one while the GPU
+                // still reads it), at least 4 MB
+                self.vbo_size = self.vbo_size.max(len.next_power_of_two()).max(4 << 20);
+                gl.buffer_data_size(glow::ARRAY_BUFFER, self.vbo_size as i32, glow::STREAM_DRAW);
+                self.vbo_at = 0;
+            }
+            let bytes = std::slice::from_raw_parts(verts.as_ptr() as *const u8, len);
+            gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, self.vbo_at as i32, bytes);
+            let first = (self.vbo_at / size_of::<Vertex>()) as i32;
+            gl.draw_arrays(pipe.mode, first, verts.len() as i32);
             gl.bind_vertex_array(None);
         }
+        self.vbo_at += len;
+        self.batch_verts.clear();
     }
 
     /// Set GL up to draw into the target with `pipe`'s state, by `prog` (a vertex shader with
@@ -2185,6 +2254,7 @@ fn compare(f: u32) -> u32 {
 /// (D3DPRIMITIVETYPE). Strips and fans become lists, so that flat shading takes the colour of
 /// each triangle's first vertex, as Direct3D does.
 fn draw(kind: u32, fvf: u32, verts: u32, n: u32, seq: &[u32]) {
+    super::sample::DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if fvf & 0xe != 4 {
         static SAID: OnceLock<()> = OnceLock::new();
         if SAID.set(()).is_ok() {
@@ -2223,19 +2293,25 @@ fn draw(kind: u32, fvf: u32, verts: u32, n: u32, seq: &[u32]) {
         }
     };
     let len = seq.len();
-    let order: Vec<u32> = match kind {
-        4 => seq[..len - len % 3].to_vec(),
-        5 => (0..len.saturating_sub(2)).flat_map(|i| if i % 2 == 0 { [i, i + 1, i + 2] } else { [i, i + 2, i + 1] }).map(|i| seq[i]).collect(),
-        6 => (1..len.saturating_sub(1)).flat_map(|i| [i, i + 1, 0]).map(|i| seq[i]).collect(),
-        2 => seq[..len - len % 2].to_vec(),
-        3 => (0..len.saturating_sub(1)).flat_map(|i| [i, i + 1]).map(|i| seq[i]).collect(),
-        1 => seq.to_vec(),
+    let mut vs = DRAW_VS.with_borrow_mut(std::mem::take);
+    vs.clear();
+    match kind {
+        4 => vs.extend(seq[..len - len % 3].iter().map(|&i| vertex(i))),
+        5 => vs.extend(
+            (0..len.saturating_sub(2))
+                .flat_map(|i| if i % 2 == 0 { [i, i + 1, i + 2] } else { [i, i + 2, i + 1] })
+                .map(|i| vertex(seq[i])),
+        ),
+        6 => vs.extend((1..len.saturating_sub(1)).flat_map(|i| [i, i + 1, 0]).map(|i| vertex(seq[i]))),
+        2 => vs.extend(seq[..len - len % 2].iter().map(|&i| vertex(i))),
+        3 => vs.extend((0..len.saturating_sub(1)).flat_map(|i| [i, i + 1]).map(|i| vertex(seq[i]))),
+        1 => vs.extend(seq.iter().map(|&i| vertex(i))),
         _ => {
             log!("warn: Direct3D: primitive type {kind} is not supported");
+            DRAW_VS.with_borrow_mut(|v| *v = vs);
             return;
         }
-    };
-    let mut vs: Vec<Vertex> = order.into_iter().map(vertex).collect();
+    }
     let (mode, per) = match kind {
         1 => (glow::POINTS, 1),
         2 | 3 => (glow::LINES, 2),
@@ -2296,6 +2372,7 @@ fn draw(kind: u32, fvf: u32, verts: u32, n: u32, seq: &[u32]) {
     if !vs.is_empty() {
         with_render(|r, st, gl| r.draw(gl, st, mode, &vs));
     }
+    DRAW_VS.with_borrow_mut(|v| *v = vs);
 }
 
 #[cfg(test)]

@@ -31,12 +31,14 @@ pub fn child_if_asked() {
 /// Run `RTPatchApply32NoCall("<old dir>" "<patch file>")` with the game folder as `C:\Black & White`.
 fn child(dll: &std::path::Path, rtp: &str, dir: PathBuf) -> u32 {
     let img = Image::load(dll).unwrap_or_else(|e| panic!("{}: {e}", dll.display()));
+    // before compiling: the code takes the memory's fixed base as a constant
+    platform::reserve_memory();
     let mut code = Code::new(&img);
     let mut seeds = vec![(img.entry, "DllMain".to_string())];
     seeds.extend(img.exports());
     let ranges = find_functions(&mut code, &seeds);
     let prog = Program::build(&mut code, &ranges);
-    let smc = Smc::find(&prog, &mut code);
+    let smc = Smc::find(&prog, &mut code, &Default::default());
     // its _chkstk returns with `jmp eax`: done by the host
     let pattern = platform::crt::CHKSTK_JMP;
     let hooks: Vec<(u32, Hook)> = img
