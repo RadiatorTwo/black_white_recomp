@@ -196,6 +196,7 @@ fn open(h: u32, sub: u32, out: u32) -> u32 {
         // both read the registry: before it is locked here
         let (w, hh) = super::display::game_size();
         let depth = super::display::colour_depth();
+        log!("screen: the game's start size {w}x{hh}x{depth}");
         let mut r = reg();
         let key = r.key_mut(&p);
         key.insert("ScreenW".into(), (REG_DWORD, w.to_le_bytes().to_vec()));
@@ -369,13 +370,15 @@ fn reg_enum_value(c: &mut Cpu) -> u32 {
     let Some(p) = r.path(h, 0) else { return NOT_FOUND };
     let Some(key) = r.find(&p) else { return NO_MORE_ITEMS };
     let Some((n, (t, d))) = r.keys[key].iter().nth(k as usize) else { return NO_MORE_ITEMS };
+    if trace() {
+        log!("reg: enum {p} {k} -> {n} {t} {d:?}");
+    }
     let m = mem();
     let room = m.rd32(name_len);
     if (n.len() as u32) >= room {
         return MORE_DATA;
     }
     put_cstr(name, n, room);
-    m.wr32(name_len, n.len() as u32);
     if ty != 0 {
         m.wr32(ty, *t);
     }
@@ -383,12 +386,17 @@ fn reg_enum_value(c: &mut Cpu) -> u32 {
         let room = m.rd32(len);
         m.wr32(len, d.len() as u32);
         if data != 0 {
+            // the name's size stays as given, as in Windows: LHLogR (0x10008f86) asks again with
+            // a bigger data buffer and the same name size; set to the name's length, the second
+            // call failed and ended its search (BWSetup's PingServer, a string, came before
+            // ScreenW/ScreenH/ScreenD: the game started at its default 800x600x16)
             if (room as usize) < d.len() {
                 return MORE_DATA;
             }
             m.slice(data, d.len()).copy_from_slice(d);
         }
     }
+    m.wr32(name_len, n.len() as u32);
     OK
 }
 

@@ -292,6 +292,10 @@ once, the window's and the game's (below, "Resolution without a restart"). Colou
 default 32) is the game's ScreenD in the same key (its own default 16): DirectDraw offers 16-
 and 32-bit modes, the screen at 32 bits is X8R8G8B8 (`ddraw::screen_format`). Never read the
 registry while `advapi32::reg()` is locked (`open` reads the settings first): it deadlocks.
+LHLogR finds a value by RegEnumValueA (0x10008f86): when the data does not fit it asks again
+with a bigger buffer and the same name size, so on ERROR_MORE_DATA the name size must stay as
+given (2026-12-20: set to the name's length, the retry failed at BWSetup's string PingServer
+and the game never saw ScreenW/ScreenH/ScreenD: always 800x600x16, 4:3 scaled).
 Texture filter (menu and launcher, `display::texture_filter`, REG_DWORD `TextureFilter`: 0
 Original, 1 Trilinear, 2-16 anisotropic, default 16; `BW_TEXFILTER=<n>`): `d3d.rs` makes
 mipmaps for every game texture at upload (always, so a change never meets a texture without
