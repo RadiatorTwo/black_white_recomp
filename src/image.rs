@@ -82,6 +82,13 @@ impl Image {
         )
     }
 
+    /// Put bytes at a virtual address (in a section's raw data).
+    pub fn write(&mut self, addr: u32, bytes: &[u8]) {
+        let s = self.sections.iter().find(|s| addr >= s.va && addr + bytes.len() as u32 <= s.va + s.rsize).expect("an address in the file");
+        let o = (s.raw + addr - s.va) as usize;
+        self.data[o..o + bytes.len()].copy_from_slice(bytes);
+    }
+
     /// Move the image to another base: its relocations (.reloc, HIGHLOW entries) applied to
     /// the file's bytes, the sections and the entry moved.
     pub fn rebase(&mut self, base: u32) {

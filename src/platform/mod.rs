@@ -22,6 +22,7 @@ pub mod frame_limit;
 pub mod gdi32;
 pub mod gl;
 pub mod kernel32;
+pub mod land;
 pub mod lionhead;
 pub mod misc;
 pub mod msacm;
@@ -946,7 +947,7 @@ fn find_import(dll: &str, name: &str) -> Option<&'static Import> {
 /// Game functions replaced by our own (`jit::compile`).
 pub fn hooks(title: Title) -> &'static [(u32, rt::Hook)] {
     match title {
-        Title::BlackWhite => &[],
+        Title::BlackWhite => &[(land::HOOK, land::block)],
         // It puts code of its own before CreateFileA and GetFileAttributesA that looks in the
         // main game's folder for files missing in the add-on's: hand-written (returns with
         // `jmp edx`, which the recompiled code cannot follow). `kernel32::in_main_game` does it.

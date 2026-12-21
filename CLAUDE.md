@@ -390,6 +390,20 @@ Speed (2026-12-21; the world at 800x600, VSync off, Max FPS unlimited: ~69 -> ~1
   textures or arrays would join them). The front end's recording for pictures between
   (`menu_step`, `RECORD_MENU`) is off: B&W never draws them, it cost every picture.
 - `lto = "thin"` in the release profile.
+- The landscape on the GPU (`platform/land.rs`, main game only; the user's decision: geometry
+  goes to shaders, no rewrites in Rust). 0x874aa0 draws a block of 17x17 cells of 8 bytes (blue,
+  green, red, light; height, -, flags u16: 0x80 split, 0x200 hole). `land::patch` changes the EXE
+  in memory before discovery: it goes through the dead SSE version's place (0x7a1800) to our hook
+  0x7a1860 and past its loops (transform, haze, clipping 0x875c60/0x81a760/0x81dd90); the game's
+  code still sets materials and states. Its DrawIndexedPrimitive calls then come with 0 vertices
+  and are told apart by return address (6 passes: `Pass`). Cells in one GL buffer (compared each
+  picture, uploaded when changed), triangle lists kept per block, detail level, edges and mirror.
+  `BW_LAND=cpu`: the game's own loops; `BW_LAND=alt` with `BW_SAMPLE`: by turns every 2 s in one
+  run (the way to compare speed and, with `BW_SHOT=..{t}.png`, pictures). Same scene: village
+  ~130 -> ~175 fps, coast ~173 -> ~268; same pictures but for the outermost border (there the
+  game's clipping rounds).
+- Closing the game saves the profile's automatic saved game (slot 20), camera included: test
+  runs belong in a copy of the game folder.
 
 Tools: `examples/dis.rs <folder> <addr|all>` (an address inside a function shows that
 function), `examples/linear.rs <folder> <addr> [bytes]` (straight-line disassembly),

@@ -2,6 +2,10 @@
 
 ## Done
 
+- 2026-12-21: Speed, step 2: the landscape is drawn by the GPU (`platform/land.rs`): village
+  ~130 -> ~175 fps, coast ~173 -> ~268 (800x600, no VSync, unlimited, both ways by turns in one
+  run). CLAUDE.md "Speed". Open: Creature Isle (its addresses, still on the CPU there).
+
 - 2026-12-21: The new frame pace from recomp_kit: refreshes from the display itself, a numbered
   one for each picture, one picture kept ready in fullscreen from 100 Hz on; the setting Display
   pace is gone (menu, launcher). Limit 90 on 240 Hz: 80 -> 90 fps. Open: fullscreen in the world
@@ -114,14 +118,12 @@ may remain.
 
 ## Next
 
-0. Speed, step 2 (the goal: ~1000 fps on this machine, worst frames counted; recomp_kit
-   GUIDE 8a): the landscape function 0x874aa0 (13-25% of the world) and 0x81dd90 (7-10%)
-   onto the GPU (the user's decision 2026-12-21: geometry is not rewritten in Rust, it goes
-   to shaders: find what they compute per vertex, feed the source data to GL and transform
-   there); GL batches across texture changes
-   (bindless textures or arrays: ~220 batches a picture, ~5% in the driver); the hitch of
-   ~76,000 WriteFile calls in 2 s (a save in the world, 21% then); worst frame times with the
-   frame display; remove the unused front-end recording code (`RECORD_MENU`).
+0. Speed, step 3 (the goal: ~1000 fps on this machine, worst frames counted; recomp_kit
+   GUIDE 8a): the landscape on the GPU in Creature Isle too (addresses by code shape); the models'
+   corners (0x84ba90, 0x856d40, 0x850900, 0x859530, 0x85ab10, a few percent each) onto the GPU;
+   GL batches across texture changes (bindless textures or arrays: ~230 batches a picture); the
+   hitch of ~76,000 WriteFile calls in 2 s (a save in the world, 21% then); worst frame times with
+   the frame display; remove the unused front-end recording code (`RECORD_MENU`).
 1. Keep playing further into the game (later lands, saving and loading, miracles, the
    creature's learning) and fix what breaks.
 2. Check in the world that sounds sit right in 3D (`dsound.rs`: rolloff and left/right only,

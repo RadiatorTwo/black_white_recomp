@@ -525,6 +525,10 @@ thread_local! {
 /// DrawIndexedPrimitive(type, FVF, vertices, vertex count, 16-bit indices, index count, flags)
 fn dev_draw_indexed_primitive(c: &mut Cpu) -> u32 {
     let (kind, fvf, verts, n, idx, ni) = (arg(c, 1), arg(c, 2), arg(c, 3), arg(c, 4), arg(c, 5), arg(c, 6));
+    // past our arguments: 0x82f810's three saved registers, then where it was called from
+    if n == 0 && super::land::draw(verts, n, idx, arg(c, 11)) {
+        return OK;
+    }
     let m = mem();
     SEQ.with_borrow_mut(|seq| {
         seq.clear();
@@ -1348,12 +1352,23 @@ impl Own<'_> {
     /// Set GL up as a device draw with the device's current states would be, by our program,
     /// with `surface` as the texture (0: none).
     pub fn apply(&mut self, p: &OwnProgram, surface: u32) {
+        self.apply_with(p, surface, self.st.rs[RS_CULLMODE]);
+    }
+
+    /// The same with the device's texture, the triangles counter-clockwise on the screen left
+    /// out whatever the device's state is.
+    pub fn apply_culled(&mut self, p: &OwnProgram) {
+        self.apply_with(p, self.st.tex[0], 3);
+    }
+
+    fn apply_with(&mut self, p: &OwnProgram, surface: u32, cull: u32) {
         let tex = if surface != 0 { self.r.texture(self.gl, surface) } else { None };
         if let Some(rec) = &mut self.r.rec {
             rec.used.extend(tex);
         }
         let mut rs = [0; 64];
         rs.copy_from_slice(&self.st.rs[..64]);
+        rs[RS_CULLMODE] = cull;
         let pipe = Pipe { mode: glow::TRIANGLES, tex, rs, ts: self.st.tss[0], viewport: self.st.viewport };
         self.r.apply(self.gl, p.prog, &p.u, &pipe);
     }

@@ -123,10 +123,11 @@ pub fn start() {
                 let flips = FLIPS.swap(0, Ordering::Relaxed);
                 let per = |n: usize| n as f64 / flips.max(1) as f64;
                 log!(
-                    "sample: {total} samples, {:.1} pictures a second, {:.0} draws and {:.0} batches a picture",
+                    "sample: {total} samples, {:.1} pictures a second, {:.0} draws and {:.0} batches a picture, {}",
                     flips as f64 / secs,
                     per(DRAWS.swap(0, Ordering::Relaxed)),
-                    per(BATCHES.swap(0, Ordering::Relaxed))
+                    per(BATCHES.swap(0, Ordering::Relaxed)),
+                    super::land::report()
                 );
                 {
                     let held = std::mem::take(&mut *super::HELD_TIME.lock().unwrap());
