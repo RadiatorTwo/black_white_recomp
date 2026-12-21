@@ -47,7 +47,7 @@ impl Row {
 
 /// The pages of Black & White's menu.
 pub fn pages() -> Vec<Page> {
-    vec![Page { title: "Display", rows: vec![fullscreen(), window_size(), colour_depth(), anti_aliasing(), texture_filter(), vsync(), display_pace(), max_fps(), show_fps()] }]
+    vec![Page { title: "Display", rows: vec![fullscreen(), window_size(), colour_depth(), anti_aliasing(), texture_filter(), vsync(), max_fps(), show_fps()] }]
 }
 
 fn on_off(name: &'static str, note: &'static str, get: fn() -> bool, set: fn(bool)) -> Row {
@@ -56,15 +56,6 @@ fn on_off(name: &'static str, note: &'static str, get: fn() -> bool, set: fn(boo
 
 fn vsync() -> Row {
     on_off("VSync", "Pictures change at the display's refresh (no tearing)", super::frame_limit::vsync, super::frame_limit::set_vsync)
-}
-
-fn display_pace() -> Row {
-    on_off(
-        "Display pace",
-        "With VSync pictures keep to the display's own refreshes. Off: by the clock (a periodic stutter)",
-        super::frame_limit::display_pace,
-        super::frame_limit::set_display_pace,
-    )
 }
 
 fn max_fps() -> Row {

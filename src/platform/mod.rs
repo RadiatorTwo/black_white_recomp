@@ -30,6 +30,7 @@ pub mod sample;
 pub mod small;
 pub mod stats;
 pub mod user32;
+pub mod vblank;
 pub mod waveout;
 pub mod wide;
 pub mod window;

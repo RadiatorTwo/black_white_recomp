@@ -2,6 +2,11 @@
 
 ## Done
 
+- 2026-12-21: The new frame pace from recomp_kit: refreshes from the display itself, a numbered
+  one for each picture, one picture kept ready in fullscreen from 100 Hz on; the setting Display
+  pace is gone (menu, launcher). Limit 90 on 240 Hz: 80 -> 90 fps. Open: fullscreen in the world
+  by eye, a G-Sync/FreeSync display.
+
 - 2026-12-21: Speed, step 1: the world (800x600, no VSync, unlimited) ~69 -> ~136 fps. The
   recompiler core from recomp_kit (fixed memory base, inlining, flag liveness, x87 cache and
   versions, dense lookups), the turn with a time slice, quick imports keeping the turn, the

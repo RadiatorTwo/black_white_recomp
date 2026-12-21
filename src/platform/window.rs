@@ -610,80 +610,63 @@ fn try_with_host<R>(f: impl FnOnce(&mut Host) -> R) -> Option<R> {
     HOST.with(|h| h.try_borrow_mut().ok()?.as_mut().map(f))
 }
 
-/// The display's refreshes as the desktop's compositor keeps them: when one is (the last or
-/// the next) and the time between two (None when unknown: no compositor, or the window not on
-/// the main display, whose refreshes the compositor gives). Pictures paced by a clock of their
-/// own drift against the display's; this lets `frame_limit` keep to its refreshes.
-#[cfg(windows)]
-pub fn vblank() -> Option<(Instant, Duration)> {
-    use windows_sys::Win32::Graphics::Dwm::{DWM_TIMING_INFO, DwmGetCompositionTimingInfo};
-    use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
-    let mut info: DWM_TIMING_INFO = unsafe { std::mem::zeroed() };
-    info.cbSize = std::mem::size_of::<DWM_TIMING_INFO>() as u32;
-    let (mut now, mut freq) = (0i64, 0i64);
-    let at = Instant::now();
-    unsafe {
-        if DwmGetCompositionTimingInfo(std::ptr::null_mut(), &mut info) != 0 || QueryPerformanceCounter(&mut now) == 0 || QueryPerformanceFrequency(&mut freq) == 0 {
-            return None;
-        }
-    }
-    if freq <= 0 || info.qpcRefreshPeriod == 0 || info.qpcVBlank == 0 {
-        return None;
-    }
-    let secs = |ticks: u64| Duration::from_secs_f64(ticks as f64 / freq as f64);
-    let period = secs(info.qpcRefreshPeriod);
-    // the compositor's refreshes are the main display's: only for a window on it, and only
-    // when its rate is the display's
-    let (hz, main) = display();
-    if !main || hz.is_none_or(|hz| (period.as_secs_f64() * hz - 1.0).abs() > 0.02) {
-        return None;
-    }
-    let (now, vb) = (now as u64, info.qpcVBlank);
-    let refresh = if vb <= now { at.checked_sub(secs(now - vb))? } else { at + secs(vb - now) };
-    Some((refresh, period))
-}
-
-#[cfg(not(windows))]
-pub fn vblank() -> Option<(Instant, Duration)> {
-    None
-}
-
 /// The refresh rate of the display the window is on (Hz), looked up again every 2 s (it
 /// changes when the window moves to another display). None when unknown.
 pub fn refresh_hz() -> Option<f64> {
-    display().0
+    display().hz
 }
 
-/// The window's display: its refresh rate and whether it is the main display.
-fn display() -> (Option<f64>, bool) {
-    type Seen = (Instant, Option<f64>, bool);
-    static LAST: Mutex<Option<Seen>> = Mutex::new(None);
+/// Does the window fill its display (fullscreen, or a test's window of its size)? As
+/// `refresh_hz` from any thread, up to 2 s old.
+pub fn fills_display() -> bool {
+    display().full
+}
+
+/// The name of the display the window is on (Windows: `\\\\.\\DISPLAY1`), known as `refresh_hz` is.
+pub fn display_name() -> Option<String> {
+    display().name
+}
+
+/// What is known of the window and its display (`display`).
+#[derive(Clone, Default)]
+struct Display {
+    /// the display's refresh rate (`refresh_hz`)
+    hz: Option<f64>,
+    name: Option<String>,
+    /// it is the main display
+    main: bool,
+    /// the window fills it
+    full: bool,
+}
+
+/// The window's display, looked up again every 2 s on the window's thread.
+fn display() -> Display {
+    static LAST: Mutex<Option<(Instant, Display)>> = Mutex::new(None);
     let mut last = LAST.lock().unwrap();
-    if let Some((at, hz, main)) = *last
-        && (at.elapsed() < Duration::from_secs(2) || !on_main())
-    {
-        return (hz, main);
-    }
-    if !on_main() {
-        return (None, false);
+    match &*last {
+        Some((at, seen)) if at.elapsed() < Duration::from_secs(2) || !on_main() => return seen.clone(),
+        None if !on_main() => return Display::default(),
+        _ => {}
     }
     let looked = try_with_host(|h| {
-        let Some(w) = h.app.window.as_ref() else { return None };
+        let w = h.app.window.as_ref()?;
         let m = w.current_monitor();
-        let main = m.is_some() && m == w.primary_monitor();
-        Some((m.and_then(|m| m.refresh_rate_millihertz()).map(|mhz| mhz as f64 / 1000.0), main))
+        Some(Display {
+            hz: m.as_ref().and_then(|m| m.refresh_rate_millihertz()).filter(|&mhz| mhz >= 20_000).map(|mhz| mhz as f64 / 1000.0),
+            name: m.as_ref().and_then(|m| m.name()),
+            main: m.is_some() && m == w.primary_monitor(),
+            full: w.fullscreen().is_some() || m.is_some_and(|m| m.size() == w.inner_size()),
+        })
     });
-    match looked {
-        Some(Some((hz, main))) => {
-            if last.is_none_or(|(_, h, m)| (h, m) != (hz, main)) {
-                eprintln!("display: {} Hz, {}", hz.map_or("unknown".into(), |hz| format!("{hz:.2}")), if main { "main display" } else { "not the main display" });
-            }
-            *last = Some((Instant::now(), hz, main));
-            (hz, main)
-        }
-        // no window yet, or the host busy: the last value
-        _ => last.map_or((None, false), |(_, hz, main)| (hz, main)),
+    // no window yet, or the host busy: the last value
+    let Some(seen) = looked.flatten() else {
+        return last.as_ref().map_or(Display::default(), |(_, seen)| seen.clone());
+    };
+    if last.as_ref().is_none_or(|(_, old)| (old.hz, old.main) != (seen.hz, seen.main)) {
+        eprintln!("display: {} Hz, {}", seen.hz.map_or("unknown".into(), |hz| format!("{hz:.2}")), if seen.main { "main display" } else { "not the main display" });
     }
+    *last = Some((Instant::now(), seen.clone()));
+    seen
 }
 
 /// Where a frame of w x h lands in a window of ww x wh: offset and scale.

@@ -589,10 +589,6 @@ impl App {
         row(ui, "VSync", &mut |ui| {
             ui.checkbox(&mut vsync, "Pictures change at the display's refresh (no tearing)");
         });
-        let mut pace = display::get(&dir, "DisplayPace").unwrap_or(1).min(1) == 1;
-        row(ui, "Display pace", &mut |ui| {
-            ui.checkbox(&mut pace, "With VSync pictures keep to the display's own refreshes");
-        });
         let old_max = display::get(&dir, "MaxFps").filter(|v| limit::CHOICES.contains(v)).unwrap_or(limit::DISPLAY);
         let mut max = old_max;
         row(ui, "Max FPS", &mut |ui| {
@@ -608,7 +604,6 @@ impl App {
         });
         let changes = [
             ("VSync", vsync as u32, display::get(&dir, "VSync").unwrap_or(1).min(1)),
-            ("DisplayPace", pace as u32, display::get(&dir, "DisplayPace").unwrap_or(1).min(1)),
             ("MaxFps", max, old_max),
             ("ShowFps", fps as u32, display::get(&dir, "ShowFps").unwrap_or(0).min(1)),
             ("TextureFilter", filter, display::get(&dir, "TextureFilter").unwrap_or(16)),

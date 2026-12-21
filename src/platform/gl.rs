@@ -41,59 +41,23 @@ pub struct Gl {
     stats: Option<glow::Texture>,
     /// the swap interval in effect (0: no vsync)
     vsync: u32,
+    /// after the last swap, with a picture kept ready (`set_queue`)
+    swapped: Option<glow::Fence>,
 }
 
-/// The refreshes of the window's display as the swaps end, followed like a PLL: a refresh
-/// (`at`), the time between two (`every`, from the display's rate and corrected by the swaps:
-/// Windows says 59 for 59.94 Hz) and how many swaps fell on it, less those off it.
-struct Grid {
-    at: std::time::Instant,
-    every: f64,
-    good: u32,
-    /// `good` reached `GRID_GOOD` once: used until it is 0
-    locked: bool,
+/// With vsync a finished picture may wait in the driver while the one before is shown.
+static QUEUE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the driver may keep a picture ready ahead of the screen (vsync). With one ready, a
+/// picture that takes longer than a refresh now and then is not seen; without (glFinish after
+/// each swap) its refresh is lost. It costs a refresh of delay: not for slow displays
+/// (`frame_limit::pace`).
+pub fn set_queue(on: bool) {
+    QUEUE.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-static GRID: std::sync::Mutex<Option<Grid>> = std::sync::Mutex::new(None);
-
-/// Swaps on the grid (less those off it) before it is used.
-const GRID_GOOD: u32 = 30;
-
-/// A swap (vsync, waited for) ended at `t`: the grid moves a little towards it. A swap off the
-/// grid (one that did not wait: a hitch) counts against it.
-fn note_swap(t: std::time::Instant) {
-    let Some(hz) = super::window::refresh_hz() else {
-        *GRID.lock().unwrap() = None;
-        return;
-    };
-    let nominal = 1.0 / hz;
-    let mut g = GRID.lock().unwrap();
-    if let Some(gr) = g.as_mut().filter(|gr| (gr.every / nominal - 1.0).abs() < 0.03) {
-        let x = t.saturating_duration_since(gr.at).as_secs_f64() / gr.every;
-        let (k, r) = (x.round(), x - x.round());
-        if k >= 1.0 && r.abs() < 0.25 {
-            // the refresh it fell on, a fifth of the way towards it; the period a little
-            gr.at += std::time::Duration::from_secs_f64((k + 0.2 * r) * gr.every);
-            gr.every += 0.02 * r * gr.every / k;
-            gr.good = (gr.good + 1).min(4 * GRID_GOOD);
-            gr.locked |= gr.good >= GRID_GOOD;
-            return;
-        }
-        gr.good = gr.good.saturating_sub(1);
-        if gr.good > 0 {
-            return;
-        }
-    }
-    *g = Some(Grid { at: t, every: nominal, good: 0, locked: false });
-}
-
-/// The refreshes of the window's display from the swaps' ends (`note_swap`): one of them and
-/// the time between two, as `window::vblank` gives the compositor's. None until enough swaps
-/// fell on the grid, or when they stopped (no vsync, nothing shown for a while).
-pub fn swap_grid() -> Option<(std::time::Instant, std::time::Duration)> {
-    let g = GRID.lock().unwrap();
-    let gr = g.as_ref()?;
-    (gr.locked && gr.at.elapsed() < std::time::Duration::from_millis(200)).then(|| (gr.at, std::time::Duration::from_secs_f64(gr.every)))
+pub fn queue() -> bool {
+    QUEUE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The swap interval asked for (`frame_limit`): 1 with vsync, 0 without; used from the next swap.
@@ -236,6 +200,7 @@ impl Gl {
             margin: 0.0,
             stats: None,
             vsync: 0,
+            swapped: None,
         };
         (win, g)
     }
@@ -387,13 +352,21 @@ impl Gl {
             };
             let _ = self.surface.set_swap_interval(&self.context, interval);
         }
+        // one picture ready ahead of the screen and no more: the swap before this one is done
+        if let Some(f) = self.swapped.take() {
+            unsafe {
+                self.gl.client_wait_sync(f, glow::SYNC_FLUSH_COMMANDS_BIT, 100_000_000);
+                self.gl.delete_sync(f);
+            }
+        }
         super::frame_limit::before_swap();
         let _ = self.surface.swap_buffers(&self.context);
-        if vsync != 0 && super::frame_limit::display_pace() {
-            // each swap waits for its refresh: nothing queued ahead of the screen, and the
-            // swaps' ends give the refreshes of the window's display (`swap_grid`)
-            unsafe { self.gl.finish() };
-            note_swap(std::time::Instant::now());
+        if vsync != 0 {
+            if queue() {
+                self.swapped = unsafe { self.gl.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0) }.ok();
+            } else {
+                unsafe { self.gl.finish() };
+            }
         }
         out
     }

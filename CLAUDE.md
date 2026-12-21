@@ -324,20 +324,24 @@ Frame display (2026-12-14, `stats.rs` from recomp_kit): frames a second, mean, l
 game's Flips (`ddraw::s_flip`), drawn by `Gl::draw_stats` after the BW_SHOT read-back (not in
 shots). F12 (unbound in the game's defaults; DIK_F9 is its highest default F key), the menu's
 Show FPS and the launcher's checkbox; REG_DWORD `ShowFps`, `BW_STATS=0/1` overrides.
-Frame pace (2026-12-14, `frame_limit.rs` from recomp_kit's `frame_limit` + `tween::Pacer`):
-every Flip waits in `frame_limit::pace` (before, all waited for a fixed 60 Hz `vertical_blank`;
-`BW_MENU_FPS=<n>` still does that), WaitForVerticalBlank no longer waits. Settings `VSync`
-(swap interval 1), `DisplayPace` (with VSync: turns on the display's refreshes, from DWM's
-timing on the main display, else from the swaps' ends, `gl::swap_grid`), `MaxFps` (Display,
-30..360, Unlimited; default Display), in the F10 menu and the launcher; `BW_VSYNC`,
-`BW_DISPLAY_PACE`, `BW_MAX_FPS` override them. Two changes to the kit's pacer: behind (the game
-slower than the limit) it does not wait for a grid point (a 9 ms menu on 240 Hz came at 58 fps),
-and it leaves the measured time from the pace to the swap (`before_swap`; resolve, copy, window
-drawn) before the grid point (60 fps with VSync on 240 Hz came at 51). Measured on the 240 Hz
-second display, menu: VSync+60 exactly 60, VSync+Display ~100 (the menu's own speed), Unlimited
-100-500. The world at high rates was not checked (scripted clicks do not reach the main menu at
-2560x1440; the game's hand stays top left). The log names the display: `display: 240.00 Hz`.
-The launcher's Display tab sets the same nine values straight in `registry.txt`
+Frame pace (2026-12-21, `frame_limit.rs` and `vblank.rs` from recomp_kit 533224e): every Flip
+waits in `frame_limit::pace` (`BW_MENU_FPS=<n>`: a fixed refresh instead), WaitForVerticalBlank
+does not wait. Settings `VSync` (swap interval 1) and `MaxFps` (Display, 30..360, Unlimited;
+default Display), in the F10 menu and the launcher; `BW_VSYNC`, `BW_MAX_FPS` override them. With
+VSync a thread takes the refreshes from the window's own display (`vblank::grid`,
+D3DKMTWaitForVerticalBlankEvent) and each picture has a numbered one (`Turns`), swapped halfway
+before it; a limit that is no whole fraction of the rate keeps its average. A picture each
+refresh in fullscreen: the swap paces, from 100 Hz on with one picture kept ready
+(`gl::set_queue`). No grid (variable refresh, not Windows): the swap or the clock. Never pace by
+the swaps' ends or the compositor (the kit's LESSONS, Vsync; the setting `DisplayPace` that did is
+gone). Ours, not the kit's: no present thread here, so the measured time from the pace to the swap
+(`before_swap`) is left before the turn; `next_shown` is left out (no pictures between).
+`BW_PACE_LOG=1` logs every 2 s how many refreshes the pictures are apart. Measured on the 240 Hz
+second display at 800x600, menu: limit 60 all 4 refreshes apart, limit 90 exactly 90 (80 before);
+world at 60: 60.0, ~92% 4 apart (with BW_SHOT writing pictures). One kept ready: only checked in
+the menu at 2560x1440 (160-195 fps, the menu's own speed; scripted clicks do not reach the menu's
+buttons at that size). The log names the display: `display: 240.00 Hz`.
+The launcher's Display tab sets the same eight values straight in `registry.txt`
 (`launcher/src/display.rs`, read and written each time).
 Resolution without a restart (2026-12-14): the menu's resolution sets the game's screen at
 once, in the menus and in the world (`display::set_mode`, called by `apply_screen` after a

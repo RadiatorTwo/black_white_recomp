@@ -1,13 +1,15 @@
-//! VSync, display pace and the most pictures a second (from recomp_kit's `frame_limit.rs` and
-//! `tween::Pacer`), three settings of the port's menu and the launcher, and the pace that keeps
-//! to them (`pace`, at each of the game's Flips). Black & White takes its time step from the
-//! clock (its world and its front end), so it may draw as many pictures as it can.
+//! VSync and the most pictures a second (from recomp_kit's `frame_limit.rs` and `tween::Pacer`),
+//! two settings of the port's menu and the launcher, and the pace that keeps to them (`pace`, at
+//! each of the game's Flips). Black & White takes its time step from the clock (its world and
+//! its front end), so it may draw as many pictures as it can.
 //!
-//! Saved in the game's key: `VSync` (on by default), `DisplayPace` (on by default), `MaxFps`
-//! (pictures a second, 0 unlimited, `DISPLAY` the display's refresh rate, the default).
-//! `BW_MAX_FPS=<n>` overrides MaxFps (0 unlimited), `BW_VSYNC=0/1` VSync (tests).
+//! Saved in the game's key: `VSync` (on by default), `MaxFps` (pictures a second, 0 unlimited,
+//! `DISPLAY` the display's refresh rate, the default). `BW_MAX_FPS=<n>` overrides MaxFps
+//! (0 unlimited), `BW_VSYNC=0/1` VSync (tests); `BW_PACE_LOG=1` logs how many refreshes the
+//! pictures are apart.
 
 use super::advapi32;
+use super::vblank::Grid;
 use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -55,19 +57,6 @@ pub fn vsync() -> bool {
 
 pub fn set_vsync(on: bool) {
     VSYNC.set(on)
-}
-
-static DISPLAY_PACE: Switch = Switch::new("DisplayPace", "BW_DISPLAY_PACE", true);
-
-/// With vsync each swap waits for its refresh and the pictures keep to the refreshes the swaps
-/// show (`gl::swap_grid`) where the compositor's are another display's. Off: the pictures by
-/// our clock alone there, a picture now and then a refresh early or late (a periodic stutter).
-pub fn display_pace() -> bool {
-    DISPLAY_PACE.get()
-}
-
-pub fn set_display_pace(on: bool) {
-    DISPLAY_PACE.set(on)
 }
 
 /// `MaxFps` for the display's refresh rate: as many pictures a second as the display the window
@@ -125,103 +114,149 @@ pub fn min_period() -> Duration {
     }
 }
 
+/// The time between two pictures on a display with a refresh `every`: the limit's (`limit`, zero
+/// unlimited). In whole refreshes while that keeps near the limit (75 on 144 Hz: 72); else its own
+/// time, each picture at the refresh next to its turn (always whole, 144 on 240 Hz was 120).
+fn period_on(limit: Duration, every: Duration) -> Duration {
+    let whole = every * (limit.div_duration_f64(every) - 0.02).ceil().max(1.0) as u32;
+    let limit = limit.max(every);
+    if whole.div_duration_f64(limit) > 1.05 { limit } else { whole }
+}
+
+/// Refreshes shorter than this may have a picture ready ahead (`gl::set_queue`: a refresh of
+/// delay, below 100 Hz more than 10 ms).
+const QUEUE_BELOW: Duration = Duration::from_millis(10);
+
 static PACER: Pacer = Pacer::new();
 
 /// At a Flip, before the picture is shown: vsync set as chosen, and the wait for this picture's
-/// turn. With vsync the turns keep to the display's refreshes, a picture every n refreshes
-/// (unlimited: every refresh); without, they come at the limit.
+/// turn. With vsync each picture has a refresh of the display it is shown at (`vblank::grid`);
+/// without, or where the refreshes are not known, they come by the clock.
 pub fn pace() {
     pace_now();
     *PACED.lock().unwrap() = Some(Instant::now());
 }
 
 fn pace_now() {
-    let min = min_period();
+    super::gl::set_vsync(vsync());
+    let limit = min_period();
     if !vsync() {
-        super::gl::set_vsync(false);
-        return PACER.pace(min);
+        return PACER.pace(limit);
     }
-    super::gl::set_vsync(true);
-    // the window's display's refreshes: the compositor's (only for the main display) or as
-    // the swaps show them; else its rate alone
-    let refresh = super::window::vblank().or_else(|| display_pace().then(super::gl::swap_grid).flatten());
-    let every = refresh
-        .map(|(_, every)| every)
-        .or_else(|| super::window::refresh_hz().map(|hz| Duration::from_secs_f64(1.0 / hz)));
-    let period = match every {
-        // the fewest refreshes not shorter than the limit's period (a little shorter is fine:
-        // 60 fps on a 60.01 Hz display)
-        Some(every) if !every.is_zero() => every * (min.div_duration_f64(every) - 0.02).ceil().max(1.0) as u32,
-        _ => min,
+    let Some(every) = super::window::refresh_hz().map(|hz| Duration::from_secs_f64(1.0 / hz)) else {
+        super::gl::set_queue(false);
+        return PACER.pace(limit);
     };
-    PACER.pace_on(period, refresh);
+    let period = period_on(limit, every);
+    // a picture each refresh in fullscreen: the swap itself paces
+    let each = period.div_duration_f64(every) < 1.02;
+    let filled = super::window::fills_display();
+    let queue = each && filled && every < QUEUE_BELOW;
+    super::gl::set_queue(queue);
+    match super::vblank::grid() {
+        Some(g) => PACER.pace_on(period.div_duration_f64(g.every()), &g, each && filled, queue),
+        // a variable refresh, or not Windows: the swap holds back what is too fast
+        None if each => PACER.reset(),
+        None => PACER.pace(period),
+    }
 }
 
-/// The pace of the pictures. A sleep may last a millisecond longer than asked: the last part
-/// before the due time is spun.
+/// The pace of the pictures: by the clock (`pace`) or on the display's refreshes (`pace_on`). (The
+/// kit's also says when the next picture will be shown, for games that draw pictures between
+/// their logic's frames; Black & White does not.)
 struct Pacer {
     next: Mutex<Option<Instant>>,
+    turns: Mutex<Option<Turns>>,
 }
 
 impl Pacer {
     const fn new() -> Self {
-        Pacer { next: Mutex::new(None) }
+        Pacer { next: Mutex::new(None), turns: Mutex::new(None) }
+    }
+
+    /// No wait here (the swaps pace): the next turns start anew.
+    fn reset(&self) {
+        *self.next.lock().unwrap() = None;
+        *self.turns.lock().unwrap() = None;
     }
 
     /// Wait for this swap's turn, the next `period` later (zero: unlimited, no wait).
     fn pace(&self, period: Duration) {
         if period.is_zero() {
-            *self.next.lock().unwrap() = None;
-            return;
+            return self.reset();
         }
-        let now = Instant::now();
-        let at = self.next.lock().unwrap().filter(|&t| t > now);
-        if let Some(t) = at {
-            sleep_until(t);
-        }
-        // the next one: a period after this, or after now if the game fell behind
-        *self.next.lock().unwrap() = Some(at.unwrap_or(now) + period);
+        *self.turns.lock().unwrap() = None;
+        let mut next = self.next.lock().unwrap();
+        let (at, then) = clock_turn(*next, Instant::now(), period);
+        *next = Some(then);
+        drop(next);
+        sleep_until(at);
     }
 
-    /// As `pace`, each turn moved to the refreshes of the display (`refresh`: one of them and
-    /// the time between two): halfway between two, so a picture a little early or late still
-    /// makes the same refresh. A pace by its own clock alone drifts against the display's: a
-    /// picture near a refresh went either way, a refresh early or late.
-    fn pace_on(&self, period: Duration, refresh: Option<(Instant, Duration)>) {
-        let Some((vblank, every)) = refresh.filter(|r| !r.1.is_zero() && !period.is_zero()) else {
-            return self.pace(period);
-        };
-        let now = Instant::now();
-        // behind (the game is slower than the limit): no wait, the swap waits for its refresh
-        // anyway; waiting for a point of the grid first made it miss one more (a menu taking
-        // 9 ms a picture on a 240 Hz display came at 58 a second instead of 110)
-        let Some(want) = self.next.lock().unwrap().filter(|&t| t > now) else {
-            *self.next.lock().unwrap() = Some(now + period);
-            return;
-        };
-        // the grid: refreshes less half a refresh; the nearest point to the turn wanted, not
-        // before now
-        let half = every / 2;
-        let grid = |t: Instant| -> Instant {
-            let base = vblank + half;
-            let k = if t >= base {
-                ((t - base).as_secs_f64() / every.as_secs_f64()).round()
-            } else {
-                -((base - t).as_secs_f64() / every.as_secs_f64()).round()
-            };
-            let off = every.mul_f64(k.abs());
-            if k >= 0.0 { base + off } else { base - off }
-        };
-        let mut at = grid(want);
-        while at < now {
-            at += every;
+    /// Each picture has its refresh of the display (`grid`), `step` refreshes after the one
+    /// before: this swap waits until only that refresh is ahead. `swap_waits`: a picture each
+    /// refresh in fullscreen, where the swap itself waits; `queue`: the driver keeps one ready
+    /// (`gl::set_queue`).
+    fn pace_on(&self, step: f64, grid: &Grid, swap_waits: bool, queue: bool) {
+        *self.next.lock().unwrap() = None;
+        let mut turns = self.turns.lock().unwrap();
+        let t = Turns::next(*turns, grid.position(Instant::now()), step, queue);
+        *turns = Some(t);
+        drop(turns);
+        if !swap_waits {
+            // the swap halfway from the refresh before: clear of both, a little early or late
+            // does not matter. It comes after the picture is shown (resolved, copied, the window
+            // drawn, all on this thread, unlike the kit's present thread): that time is left
+            let cost = (*SHOW_COST.lock().unwrap()).min(grid.every() / 2);
+            let at = grid.time(t.refresh as f64 - 0.5);
+            sleep_until(at.checked_sub(cost).unwrap_or(at));
         }
-        // the swap comes after the picture is shown (resolved, copied, the window drawn): leave
-        // the time that takes, so the swap is at the grid's point (it was half a refresh late
-        // on a 240 Hz display and waited one more: 60 fps came at 51)
-        let cost = (*SHOW_COST.lock().unwrap()).min(half);
-        sleep_until(at.checked_sub(cost).unwrap_or(at));
-        *self.next.lock().unwrap() = Some(at + period);
+    }
+}
+
+/// The turn of the swap at `now` by the clock (not before it), and the next one `period` later.
+/// The turns keep to the period on average: one that is late does not move the ones after it.
+/// More than a period behind they start again from now, without a burst to catch up.
+fn clock_turn(next: Option<Instant>, now: Instant, period: Duration) -> (Instant, Instant) {
+    let want = next.filter(|&t| t + period > now).unwrap_or(now);
+    (want.max(now), want + period)
+}
+
+/// The refreshes the pictures are shown at.
+#[derive(Clone, Copy, Debug)]
+struct Turns {
+    /// the last picture's refresh
+    refresh: i64,
+    /// where it was wanted: a step that is no whole number of refreshes keeps its average
+    want: f64,
+}
+
+impl Turns {
+    /// The refresh of the picture after this one.
+    fn after(&self, step: f64) -> i64 {
+        ((self.want + step).round() as i64).max(self.refresh + 1)
+    }
+
+    /// The turn of the picture shown now (position `now`), after `last`. One too late for its
+    /// refresh gets the next it can make; with `queue` the one the driver kept ready is shown
+    /// meanwhile, so it may be a refresh late.
+    fn next(last: Option<Turns>, now: f64, step: f64, queue: bool) -> Turns {
+        // a tenth of a refresh to draw it into the window
+        let soonest = (now + 0.1).floor() as i64 + 1 - queue as i64;
+        let anew = Turns { refresh: soonest, want: soonest as f64 };
+        // (far ahead: the grid was counted anew)
+        let Some(l) = last.filter(|l| l.after(step) <= soonest + step.ceil() as i64 + 2) else {
+            return anew;
+        };
+        let (refresh, want) = (l.after(step), l.want + step);
+        if refresh >= soonest {
+            Turns { refresh, want }
+        } else if soonest as f64 - want < step {
+            // the turns after it stay where they were
+            Turns { refresh: soonest, want }
+        } else {
+            anew
+        }
     }
 }
 
@@ -236,6 +271,48 @@ pub fn before_swap() {
         let c = t.elapsed();
         let mut cost = SHOW_COST.lock().unwrap();
         *cost = c.max(cost.mul_f64(0.95));
+        drop(cost);
+        log_swap(c);
+    }
+}
+
+/// `BW_PACE_LOG=1`: every 2 s the pictures a second, how many refreshes their swaps are apart
+/// (1, 2, .. 7, 8 or more) the mean time from the pace to the swap,
+/// and whether the driver keeps a picture ready.
+fn log_swap(cost: Duration) {
+    struct Log {
+        since: Instant,
+        last: Option<i64>,
+        n: u32,
+        cost: Duration,
+        apart: [u32; 9],
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static LOG: Mutex<Option<Log>> = Mutex::new(None);
+    if !*ON.get_or_init(|| std::env::var_os("BW_PACE_LOG").is_some_and(|v| v != "0")) {
+        return;
+    }
+    let now = Instant::now();
+    let refresh = super::vblank::grid().map(|g| g.position(now).floor() as i64);
+    let mut log = LOG.lock().unwrap();
+    let l = log.get_or_insert(Log { since: now, last: None, n: 0, cost: Duration::ZERO, apart: [0; 9] });
+    l.n += 1;
+    l.cost += cost;
+    if let (Some(a), Some(b)) = (l.last, refresh) {
+        l.apart[(b - a).clamp(0, 8) as usize] += 1;
+    }
+    l.last = refresh;
+    let t = now - l.since;
+    if t >= Duration::from_secs(2) {
+        eprintln!(
+            "pace: {:.1} pictures a second, refreshes apart (0..8+) {:?}, to the swap {:.2} ms, grid {}, one kept ready {}",
+            l.n as f64 / t.as_secs_f64(),
+            l.apart,
+            l.cost.as_secs_f64() * 1000.0 / l.n as f64,
+            if refresh.is_some() { "yes" } else { "no" },
+            if super::gl::queue() { "yes" } else { "no" }
+        );
+        *l = Log { since: now, last: refresh, n: 0, cost: Duration::ZERO, apart: [0; 9] };
     }
 }
 
@@ -248,5 +325,107 @@ fn sleep_until(t: Instant) {
     }
     while Instant::now() < t {
         std::hint::spin_loop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limit_on_a_display() {
+        let fps = |limit: f64, hz: f64| {
+            let d = |fps: f64| if fps == 0.0 { Duration::ZERO } else { Duration::from_secs_f64(1.0 / fps) };
+            (1.0 / period_on(d(limit), d(hz)).as_secs_f64()).round()
+        };
+        // not a whole number of refreshes: the limit all the same
+        assert_eq!(fps(144.0, 480.0), 144.0);
+        assert_eq!(fps(144.0, 165.0), 144.0);
+        assert_eq!(fps(120.0, 144.0), 120.0);
+        // whole, or nearly
+        assert_eq!(fps(240.0, 480.0), 240.0);
+        assert_eq!(fps(60.0, 59.94), 60.0);
+        assert_eq!(fps(75.0, 144.0), 72.0);
+        // unlimited, or above the display: every refresh
+        assert_eq!(fps(165.0, 165.0), 165.0);
+        assert_eq!(fps(0.0, 480.0), 480.0);
+        assert_eq!(fps(144.0, 60.0), 60.0);
+    }
+
+    /// The refreshes of `n` pictures, the k-th swapped `late(k)` refreshes after it could be.
+    fn turns(n: usize, step: f64, queue: bool, late: impl Fn(usize) -> f64) -> Vec<i64> {
+        let (mut last, mut now, mut out) = (None, 10.0, Vec::new());
+        for k in 0..n {
+            now += late(k);
+            let t = Turns::next(last, now, step, queue);
+            last = Some(t);
+            out.push(t.refresh);
+            // the swap returns, or its turn comes, just after the refresh before
+            now = now.max(t.refresh as f64 - if queue { 0.0 } else { 0.5 });
+        }
+        out
+    }
+
+    fn steps(r: &[i64]) -> Vec<i64> {
+        r.windows(2).map(|w| w[1] - w[0]).collect()
+    }
+
+    #[test]
+    fn pictures_on_refreshes() {
+        // every refresh, every second one
+        assert!(steps(&turns(50, 1.0, false, |_| 0.3)).iter().all(|&s| s == 1));
+        assert!(steps(&turns(50, 2.0, false, |_| 0.3)).iter().all(|&s| s == 2));
+        // 144 on 240 Hz: one or two apart, 144 on average
+        let r = turns(145, 240.0 / 144.0, false, |_| 0.3);
+        assert!(steps(&r).iter().all(|&s| s == 1 || s == 2));
+        assert_eq!(r[144] - r[0], 240);
+    }
+
+    #[test]
+    fn late_pictures() {
+        // every second refresh, one a refresh too late: only it is moved
+        let r = turns(12, 2.0, false, |k| if k == 5 { 2.6 } else { 0.3 });
+        assert_eq!(steps(&r), [2, 2, 2, 2, 3, 1, 2, 2, 2, 2, 2]);
+        // every refresh with one ready: 1.5 refreshes for a picture are not seen
+        let late = |k| if k == 5 { 1.5 } else { 0.3 };
+        assert!(steps(&turns(12, 1.0, true, late)).iter().all(|&s| s == 1));
+        // a hitch of ten refreshes: on from there, not in a burst
+        let s = steps(&turns(12, 1.0, true, |k| if k == 5 { 10.0 } else { 0.3 }));
+        assert!(s[4] >= 9 && s.iter().enumerate().all(|(k, &s)| k == 4 || s == 1), "{s:?}");
+    }
+
+    #[test]
+    fn grid_counted_anew() {
+        let last = Some(Turns { refresh: 5000, want: 5000.0 });
+        assert_eq!(Turns::next(last, 3.2, 1.0, false).refresh, 4);
+    }
+
+    #[test]
+    fn waits_for_its_refresh() {
+        let every = Duration::from_micros(4167);
+        let g = Grid::steady(Instant::now(), every);
+        let p = Pacer::new();
+        let mut last = None;
+        for _ in 0..5 {
+            p.pace_on(4.0, &g, false, false);
+            let t = p.turns.lock().unwrap().unwrap();
+            assert!(g.position(Instant::now()) >= t.refresh as f64 - 0.51);
+            assert!(last.is_none_or(|l| t.refresh - l >= 4));
+            last = Some(t.refresh);
+        }
+    }
+
+    #[test]
+    fn clock_turns() {
+        let (t0, p) = (Instant::now(), Duration::from_millis(10));
+        assert_eq!(clock_turn(None, t0, p), (t0, t0 + p));
+        // on time: a period later
+        assert_eq!(clock_turn(Some(t0 + p), t0 + p / 2, p), (t0 + p, t0 + 2 * p));
+        // half a period late: at once, the next where it was
+        let late = t0 + p * 3 / 2;
+        assert_eq!(clock_turn(Some(t0 + p), late, p), (late, t0 + 2 * p));
+        // a second later: at once, the next a period after it
+        let t = t0 + Duration::from_secs(1);
+        assert_eq!(clock_turn(Some(t0 + p), t, p), (t, t + p));
     }
 }
