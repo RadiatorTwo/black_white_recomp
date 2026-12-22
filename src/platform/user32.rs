@@ -214,7 +214,7 @@ fn poll(wait: Duration) {
                     std::thread::sleep(Duration::from_secs(2));
                     super::advapi32::save();
                     log!("window closed: quitting");
-                    std::process::exit(0)
+                    super::quit(0)
                 });
             }
             // The game pauses itself when it is deactivated (WM_ACTIVATEAPP 0), as Windows 98

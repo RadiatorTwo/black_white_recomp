@@ -420,6 +420,16 @@ Speed (2026-12-21; the world at 800x600, VSync off, Max FPS unlimited: ~69 -> ~1
 - Something outside may limit the pictures (RivaTuner's RTSSHooks64.dll on this machine: 120 a
   second, the wait shows in Flip): compare by the report's "ms of the game's main thread a
   picture", which leaves the waits in Flip out.
+- Files and critical sections (2026-12-22, `platform/file.rs`, `platform/cs.rs`): the game reads
+  and writes in pieces of 2-5 bytes (InfoScript2.txt: 884,380 reads; 20.sav: 98,014 writes), and
+  ScriptLibraryR's C runtime takes a critical section for every byte (3.25 million a
+  Script_<n>.sav). Files have a 64 KB buffer: what is still to be written goes out before any look
+  at a file by name (`host_path` calls `file::flush_all`: open files of the game only through it)
+  and before the program ends (leave it with `platform::quit`, never `std::process::exit`); a file
+  open twice, once for writing, has no buffer. Critical sections live in the guest's
+  CRITICAL_SECTION, protected by the turn alone; one that is taken gives up the turn and waits.
+  `BW_TRACE_FILES=1` logs each file's calls, bytes and time when it is closed, `BW_HITCH=<ms>`
+  every picture that took longer.
 - Flag analysis (`flag_liveness`): an instruction that may leave the flags alone must also count
   as reading them: shifts by 0, `repe cmps`/`repne scas` with ecx 0 (Creature Isle crashed in the
   world at 0x68b1bb). To find such a fault: `BW_FLAGS_ALL=1`, `BW_NO_INLINE=1` (delete
@@ -428,6 +438,9 @@ Speed (2026-12-21; the world at 800x600, VSync off, Max FPS unlimited: ~69 -> ~1
   runs belong in a copy of the game folder, put back before each run; for Creature Isle also
   `CreatureIsle/Profiles` and `CreatureIsle/Scripts/CreatureMind` (else the scenes drift apart and
   A/B numbers are wrong). `BW_INPUT`: `rclick@x,y*<ms>` holds the button (picking things up).
+
+Tests faster than `cargo test --release` (LTO for each test program, ~8 min): the same with
+`CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_DEBUG=0` and a `--target-dir` of its own.
 
 Tools: `examples/dis.rs <folder> <addr|all>` (an address inside a function shows that
 function), `examples/linear.rs <folder> <addr> [bytes]` (straight-line disassembly),

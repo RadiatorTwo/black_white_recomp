@@ -1,6 +1,7 @@
 //! KERNEL32: process and C runtime start-up, memory, files, threads and synchronisation.
 
 use super::{Import, ResId, alloc, alloc_aligned, arg, block_size, cstr, free, guest_call, host_path, log, mem, new_cstr, put_cstr, realloc, set_last_error};
+use super::file::{self, GuestFile};
 use crate::rt::Cpu;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -19,7 +20,7 @@ const ERROR_ACCESS_DENIED: u32 = 5;
 // ---- kernel objects -----------------------------------------------------------------------------
 
 pub enum Obj {
-    File(Arc<Mutex<std::fs::File>>),
+    File(Arc<Mutex<GuestFile>>),
     /// standard input/output/error (-10, -11, -12)
     Std(u32),
     Event { manual: bool, set: bool },
@@ -29,17 +30,15 @@ pub enum Obj {
     /// FindFirstFileA's entries and the next one to give
     Find { entries: Vec<FindEntry>, next: usize },
     /// CreateFileMappingA of a file
-    Mapping(Arc<Mutex<std::fs::File>>),
+    Mapping(Arc<Mutex<GuestFile>>),
 }
 
 pub struct Objects {
     map: BTreeMap<u32, Obj>,
     next: u32,
-    /// critical sections by guest address: owner thread, recursion count
-    cs: BTreeMap<u32, (u32, u32)>,
 }
 
-static OBJS: Mutex<Objects> = Mutex::new(Objects { map: BTreeMap::new(), next: 0x100, cs: BTreeMap::new() });
+static OBJS: Mutex<Objects> = Mutex::new(Objects { map: BTreeMap::new(), next: 0x100 });
 /// notified whenever an object becomes signalled
 static SIGNAL: Condvar = Condvar::new();
 
@@ -78,6 +77,11 @@ thread_local! {
 
 pub fn thread_id() -> u32 {
     TID.with(|t| *t)
+}
+
+/// The highest thread id given so far.
+pub fn threads_so_far() -> u32 {
+    NEXT_TID.load(Ordering::Relaxed) - 1
 }
 
 // ---- process ------------------------------------------------------------------------------------
@@ -131,7 +135,7 @@ fn exit_process(c: &mut Cpu) -> u32 {
     let code = arg(c, 0);
     super::advapi32::save();
     log!("ExitProcess({code})");
-    std::process::exit(code as i32)
+    super::quit(code as i32)
 }
 
 fn exit_thread(c: &mut Cpu) -> u32 {
@@ -169,7 +173,7 @@ fn output_debug_string(c: &mut Cpu) -> u32 {
 
 fn raise_exception(c: &mut Cpu) -> u32 {
     log!("RaiseException {:#x}", arg(c, 0));
-    std::process::exit(102)
+    super::quit(102)
 }
 
 // ---- drives (the CD check) ----------------------------------------------------------------------
@@ -480,7 +484,7 @@ fn global_unlock(_: &mut Cpu) -> u32 {
     0
 }
 
-// ---- thread-local storage, critical sections, interlocked ---------------------------------------
+// ---- thread-local storage, interlocked (critical sections: `cs.rs`) ------------------------------
 
 static TLS_NEXT: AtomicU32 = AtomicU32::new(0);
 
@@ -504,46 +508,6 @@ fn tls_set_value(c: &mut Cpu) -> u32 {
         t[k] = v;
     });
     1
-}
-
-fn init_cs(c: &mut Cpu) -> u32 {
-    let p = arg(c, 0);
-    mem().slice(p, 24).fill(0);
-    objects().cs.insert(p, (0, 0));
-    0
-}
-
-fn delete_cs(c: &mut Cpu) -> u32 {
-    objects().cs.remove(&arg(c, 0));
-    0
-}
-
-fn enter_cs(c: &mut Cpu) -> u32 {
-    let p = arg(c, 0);
-    let me = thread_id();
-    let mut g = objects();
-    loop {
-        let e = g.cs.entry(p).or_insert((0, 0));
-        if e.0 == 0 || e.0 == me {
-            e.0 = me;
-            e.1 += 1;
-            return 0;
-        }
-        g = wait_signal(g, None).0;
-    }
-}
-
-fn leave_cs(c: &mut Cpu) -> u32 {
-    let p = arg(c, 0);
-    let mut g = objects();
-    if let Some(e) = g.cs.get_mut(&p) {
-        e.1 = e.1.saturating_sub(1);
-        if e.1 == 0 {
-            e.0 = 0;
-            SIGNAL.notify_all();
-        }
-    }
-    0
 }
 
 fn interlocked(c: &mut Cpu, d: u32) -> u32 {
@@ -661,7 +625,11 @@ fn close_handle(c: &mut Cpu) -> u32 {
     if matches!(g.map.get(&h), Some(Obj::Thread { done: false, .. })) {
         return 1;
     }
-    if g.map.remove(&h).is_some() {
+    if let Some(o) = g.map.remove(&h) {
+        // the rest of a file is written now: tell if it cannot be (a full disk)
+        if let Obj::File(f) = &o {
+            return f.lock().unwrap().flush().is_ok() as u32;
+        }
         1
     } else {
         set_last_error(ERROR_INVALID_HANDLE);
@@ -879,7 +847,8 @@ fn create_file(c: &mut Cpu) -> u32 {
             if trace_files() {
                 log!("CreateFileA {name} (access {access:#x}, disposition {disp})");
             }
-            objects().add(Obj::File(Arc::new(Mutex::new(f))))
+            let f = file::opened(f, &path, write, &name, trace_files());
+            objects().add(Obj::File(f))
         }
         Err(e) => {
             if trace_files() {
@@ -891,7 +860,7 @@ fn create_file(c: &mut Cpu) -> u32 {
     }
 }
 
-fn file_of(h: u32) -> Option<Arc<Mutex<std::fs::File>>> {
+fn file_of(h: u32) -> Option<Arc<Mutex<GuestFile>>> {
     match objects().map.get(&h) {
         Some(Obj::File(f)) => Some(f.clone()),
         _ => None,
@@ -922,13 +891,13 @@ fn read_file(c: &mut Cpu) -> u32 {
 
 fn write_file(c: &mut Cpu) -> u32 {
     let (h, buf, n, done) = (arg(c, 0), arg(c, 1), arg(c, 2), arg(c, 3));
-    let data = mem().slice(buf, n as usize).to_vec();
+    let data: &[u8] = mem().slice(buf, n as usize);
     let ok = match objects().map.get(&h) {
         Some(Obj::Std(_)) => {
-            eprint!("{}", String::from_utf8_lossy(&data));
+            eprint!("{}", String::from_utf8_lossy(data));
             true
         }
-        Some(Obj::File(f)) => f.lock().unwrap().write_all(&data).is_ok(),
+        Some(Obj::File(f)) => f.lock().unwrap().write_all(data).is_ok(),
         _ => false,
     };
     if done != 0 {
@@ -1086,8 +1055,12 @@ fn lopen(c: &mut Cpu) -> u32 {
     }
     let mut o = std::fs::OpenOptions::new();
     o.read(mode != 1).write(mode != 0);
-    match o.open(host_path(&name)) {
-        Ok(f) => objects().add(Obj::File(Arc::new(Mutex::new(f)))),
+    let path = host_path(&name);
+    match o.open(&path) {
+        Ok(f) => {
+            let f = file::opened(f, &path, mode != 0, &name, trace_files());
+            objects().add(Obj::File(f))
+        }
         Err(_) => {
             if super::trace_api() {
                 log!("_lopen {name}: not found");
@@ -1535,7 +1508,7 @@ fn get_temp_file_name(c: &mut Cpu) -> u32 {
 
 fn fatal_app_exit(c: &mut Cpu) -> u32 {
     log!("FatalAppExitA: {}", cstr(arg(c, 1)));
-    std::process::exit(3)
+    super::quit(3)
 }
 
 /// GetDiskFreeSpaceA(root, &sectors per cluster, &bytes per sector, &free clusters, &clusters):
@@ -1712,7 +1685,7 @@ fn create_file_mapping(c: &mut Cpu) -> u32 {
     };
     let size = (hi as u64) << 32 | lo as u64;
     {
-        let g = f.lock().unwrap();
+        let mut g = f.lock().unwrap();
         if size > g.metadata().map_or(0, |m| m.len()) && g.set_len(size).is_err() {
             set_last_error(ERROR_ACCESS_DENIED);
             return 0;
@@ -1722,7 +1695,7 @@ fn create_file_mapping(c: &mut Cpu) -> u32 {
 }
 
 /// The views of mapped files: guest address -> (file, offset, bytes, written back on unmap).
-static VIEWS: Mutex<BTreeMap<u32, (Arc<Mutex<std::fs::File>>, u64, u32, bool)>> = Mutex::new(BTreeMap::new());
+static VIEWS: Mutex<BTreeMap<u32, (Arc<Mutex<GuestFile>>, u64, u32, bool)>> = Mutex::new(BTreeMap::new());
 
 /// MapViewOfFile(mapping, access, offset high, offset low, bytes): the file's bytes copied
 /// into guest memory; a view with FILE_MAP_WRITE (2) is written back by UnmapViewOfFile.
@@ -1882,7 +1855,10 @@ fn open_file(c: &mut Cpu) -> u32 {
         o.write(true).create(true).truncate(true);
     }
     match o.open(&path) {
-        Ok(f) => objects().add(Obj::File(Arc::new(Mutex::new(f)))),
+        Ok(f) => {
+            let f = file::opened(f, &path, style & 3 != 0 || style & 0x1000 != 0, &name, trace_files());
+            objects().add(Obj::File(f))
+        }
         Err(_) => {
             if of != 0 {
                 m.wr16(of + 2, ERROR_FILE_NOT_FOUND as u16);
@@ -2099,10 +2075,6 @@ pub const IMPORTS: &[Import] = &[
     ("TlsAlloc", 0, tls_alloc),
     ("TlsGetValue", 1, tls_get_value),
     ("TlsSetValue", 2, tls_set_value),
-    ("InitializeCriticalSection", 1, init_cs),
-    ("DeleteCriticalSection", 1, delete_cs),
-    ("EnterCriticalSection", 1, enter_cs),
-    ("LeaveCriticalSection", 1, leave_cs),
     ("InterlockedIncrement", 1, interlocked_increment),
     ("InterlockedDecrement", 1, interlocked_decrement),
     ("CreateEventA", 4, create_event),
@@ -2139,5 +2111,5 @@ fn exit_process_from_terminate(c: &mut Cpu) -> u32 {
     let code = arg(c, 1);
     super::advapi32::save();
     log!("TerminateProcess({code})");
-    std::process::exit(code as i32)
+    super::quit(code as i32)
 }

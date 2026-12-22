@@ -63,7 +63,7 @@ fn main() {
     }));
     // guest calls nest on the host stack like the original's: run on a thread with a large one
     let code = std::thread::Builder::new().stack_size(256 << 20).spawn(run).unwrap().join().unwrap();
-    std::process::exit(code as i32);
+    black_white_recomp::platform::quit(code as i32);
 }
 
 fn run() -> u32 {

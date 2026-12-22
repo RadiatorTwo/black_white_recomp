@@ -25,7 +25,7 @@ pub fn child_if_asked() {
     let (dll, rtp, dir) = (PathBuf::from(&args[2]), args[3].clone(), PathBuf::from(&args[4]));
     // guest calls nest on the host stack: a thread with a large one
     let code = std::thread::Builder::new().stack_size(256 << 20).spawn(move || child(&dll, &rtp, dir)).unwrap().join().unwrap();
-    std::process::exit(code as i32);
+    crate::platform::quit(code as i32);
 }
 
 /// Run `RTPatchApply32NoCall("<old dir>" "<patch file>")` with the game folder as `C:\Black & White`.

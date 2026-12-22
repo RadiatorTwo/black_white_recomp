@@ -12,9 +12,11 @@
 
 use super::advapi32;
 use super::dialog::draw::glyph;
+use super::kernel32::ms_since_start;
+use super::log;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// The key that shows and hides it (VK_F12; unbound in the game's defaults).
@@ -102,8 +104,23 @@ struct Col {
 
 static STATS: Mutex<Stats> = Mutex::new(Stats::new());
 
+/// `BW_HITCH=<ms>`: every picture that took longer is logged, with the time it was shown.
+fn hitch() {
+    static MS: OnceLock<Option<f32>> = OnceLock::new();
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let Some(least) = *MS.get_or_init(|| std::env::var("BW_HITCH").ok()?.parse().ok()) else { return };
+    let now = Instant::now();
+    if let Some(t) = LAST.lock().unwrap().replace(now) {
+        let ms = (now - t).as_secs_f32() * 1e3;
+        if ms > least {
+            log!("hitch: {ms:.1} ms at {} ms", ms_since_start());
+        }
+    }
+}
+
 /// A new picture is shown now.
 pub fn picture() {
+    hitch();
     if !on() {
         return;
     }

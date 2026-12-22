@@ -279,7 +279,7 @@ pub static DISPATCH: OnceLock<Dispatch> = OnceLock::new();
 
 fn die(msg: String) -> ! {
     eprintln!("{msg}");
-    std::process::exit(101)
+    crate::platform::quit(101)
 }
 
 impl Dispatch {

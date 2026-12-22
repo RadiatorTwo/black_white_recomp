@@ -9,6 +9,7 @@
 pub mod advapi32;
 pub mod cdaudio;
 pub mod crt;
+mod cs;
 pub mod d3d;
 pub mod ddraw;
 pub mod dialog;
@@ -17,6 +18,7 @@ pub mod display;
 pub mod dsound;
 pub mod dxt;
 mod fixed;
+pub mod file;
 pub mod fps;
 pub mod frame_limit;
 pub mod gdi32;
@@ -312,8 +314,9 @@ fn known_thunk(k: usize) -> Option<(ImpFn, i32, bool)> {
     })
 }
 
-/// Imports that never wait for another guest thread (no Sleep, no wait for an object or a
-/// critical section, no pacing): they keep the turn while they run.
+/// Imports that never wait for another guest thread (no Sleep, no wait for an object, no
+/// pacing): they keep the turn while they run. EnterCriticalSection gives it up itself where it
+/// has to wait (`cs.rs`).
 fn is_quick(name: &str) -> bool {
     if let Some(m) = name.strip_prefix("IDirect3DDevice7::") {
         return m != "Load"; // a copy between surfaces, kept as the others for safety
@@ -341,6 +344,7 @@ fn is_quick(name: &str) -> bool {
             | "InterlockedExchange"
             | "InterlockedCompareExchange"
             | "InterlockedExchangeAdd"
+            | "EnterCriticalSection"
             | "LeaveCriticalSection"
             | "GetAsyncKeyState"
             | "GetKeyState"
@@ -705,6 +709,7 @@ fn report_fault(kind: &str, a: usize, pc: usize) {
     if module.is_some() {
         log!("{}", std::backtrace::Backtrace::force_capture());
     }
+    file::flush_at_exit();
 }
 
 /// The file of the module the code at `pc` belongs to; None for code outside all modules.
@@ -771,6 +776,12 @@ fn catch_faults() {
 #[cfg(not(any(windows, all(target_os = "linux", target_arch = "x86_64"))))]
 fn catch_faults() {}
 
+/// End the program, with everything written that the game wrote to its files.
+pub fn quit(code: i32) -> ! {
+    file::flush_at_exit();
+    std::process::exit(code)
+}
+
 fn fatal(c: &Cpu, msg: &str) -> ! {
     let m = mem();
     let sp = c.r[ESP];
@@ -779,7 +790,7 @@ fn fatal(c: &Cpu, msg: &str) -> ! {
     log!("  eax {:08x} ecx {:08x} edx {:08x} ebx {:08x}", c.r[0], c.r[1], c.r[2], c.r[3]);
     log!("  esp {:08x} ebp {:08x} esi {:08x} edi {:08x}", c.r[4], c.r[5], c.r[6], c.r[7]);
     log!("  stack: {}", stack.join(" "));
-    std::process::exit(101)
+    quit(101)
 }
 
 // ---- threads ------------------------------------------------------------------------------------
@@ -842,8 +853,10 @@ pub fn on_cd(guest: &str) -> bool {
 /// A guest path ("D:\Maps\x.mad", "C:\Hogs\save.dat", "maps\x.mad") as a host path inside the
 /// game folder, each part matched case-insensitively against what exists. Relative ones start
 /// at the running program's folder (`exe_dir`; the add-on names the main game's files
-/// `..\Data\...`); `..` never leaves the game folder.
+/// `..\Data\...`); `..` never leaves the game folder. Whoever asks looks at the file by name:
+/// what the game's open files still hold is written first.
 pub fn host_path(guest: &str) -> PathBuf {
+    file::flush_all();
     let install = &INSTALL_DIR[2..];
     let full;
     let guest = if guest.starts_with(['\\', '/']) || guest.as_bytes().get(1) == Some(&b':') {
@@ -921,7 +934,7 @@ pub fn system_proc(module: u32, name: &str) -> u32 {
 
 fn find_import(dll: &str, name: &str) -> Option<&'static Import> {
     let tables: &[&[Import]] = match dll.to_ascii_uppercase().as_str() {
-        "KERNEL32.DLL" => &[kernel32::IMPORTS, kernel32::MORE_IMPORTS, kernel32::MORE_IMPORTS_2, kernel32::MORE_IMPORTS_3, kernel32::MORE_IMPORTS_4],
+        "KERNEL32.DLL" => &[kernel32::IMPORTS, cs::IMPORTS, kernel32::MORE_IMPORTS, kernel32::MORE_IMPORTS_2, kernel32::MORE_IMPORTS_3, kernel32::MORE_IMPORTS_4],
         "USER32.DLL" => &[dialog::IMPORTS, user32::IMPORTS, user32::MORE_IMPORTS, gdi32::USER_IMPORTS],
         "GDI32.DLL" => &[gdi32::IMPORTS],
         "ADVAPI32.DLL" => &[advapi32::IMPORTS],
