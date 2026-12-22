@@ -82,6 +82,10 @@ impl Game {
         if !crate::platform::land::patch(&mut exe, title) {
             eprintln!("warning: the landscape's code is not the known one: it stays on the CPU");
         }
+        // and the models
+        if !crate::platform::models::patch(&mut exe, title) {
+            eprintln!("warning: the models' code is not the known one: they stay on the CPU");
+        }
         let mut dlls = Vec::new();
         for (name, base) in DLLS {
             let own = dir.join(name);

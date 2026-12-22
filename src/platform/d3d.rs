@@ -525,6 +525,9 @@ thread_local! {
 /// DrawIndexedPrimitive(type, FVF, vertices, vertex count, 16-bit indices, index count, flags)
 fn dev_draw_indexed_primitive(c: &mut Cpu) -> u32 {
     let (kind, fvf, verts, n, idx, ni) = (arg(c, 1), arg(c, 2), arg(c, 3), arg(c, 4), arg(c, 5), arg(c, 6));
+    if n == 0 && super::models::draw(verts, idx) {
+        return OK;
+    }
     // past our arguments: 0x82f810's three saved registers, then where it was called from
     if n == 0 && super::land::draw(verts, n, idx, arg(c, 11)) {
         return OK;
@@ -686,6 +689,8 @@ struct Vertex {
     diffuse: u32,
     specular: u32,
     bounds: [f32; 4],
+    /// the texture's slot + 1, the alpha test's function and its reference, 8 bits each (`queue`)
+    how: u32,
 }
 
 /// No bounds: the texture is sampled at each pixel's centre.
@@ -738,10 +743,15 @@ layout(location = 1) in vec2 tc;
 layout(location = 2) in vec4 dif;
 layout(location = 3) in vec4 spe;
 layout(location = 4) in vec4 box;
+// see Vertex::how
+layout(location = 5) in uint how;
 uniform vec2 size;
 // the game's x, y at the framebuffer's top left (the margin: widescreen)
 uniform vec2 origin;
 flat out vec4 bounds;
+flat out int slot;
+flat out int alpha_func;
+flat out float alpha_ref;
 centroid out vec4 diffuse;
 centroid out vec4 specular;
 centroid out vec2 uv;
@@ -764,6 +774,9 @@ void main() {
     specular = spe.bgra;
     uv = tc;
     bounds = box;
+    slot = int(how & 255u) - 1;
+    alpha_func = int(how >> 8 & 255u);
+    alpha_ref = float(how >> 16 & 255u);
 }
 "#;
 
@@ -771,8 +784,9 @@ void main() {
 /// (D3DTOP) on two arguments (D3DTA), then specular, alpha test and fog: vertex fog (the
 /// specular alpha) or table fog by the distance from the eye (w = 1 / rhw; the game's fog
 /// start and end are distances, not depths).
+///
+/// The texture comes through `texel`, `texel_at` and `texels` (`ONE_TEXTURE`, `many_textures`).
 const FS: &str = r#"
-uniform sampler2D tex;
 uniform vec2 size;
 uniform vec2 origin;
 // the framebuffer's pixels per screen pixel
@@ -781,12 +795,8 @@ uniform vec2 pixel;
 uniform int filtered;
 // where the triangle's texture is sampled, x, y at least and at most (see `bound`)
 flat in vec4 bounds;
-uniform int textured;
 uniform ivec3 color_op;
-uniform ivec3 alpha_op;
 uniform vec4 factor;
-uniform int alpha_func;
-uniform float alpha_ref;
 uniform int add_specular;
 uniform int fog;
 uniform vec3 fog_color;
@@ -851,14 +861,14 @@ bool passes(float a) {
 
 // the texels around `at` that are not transparent, filtered: colour times weight, and weight
 vec4 opaque(vec2 at) {
-    ivec2 n = textureSize(tex, 0);
+    ivec2 n = texels();
     vec2 p = at * vec2(n) - 0.5;
     ivec2 i = ivec2(floor(p));
     vec2 f = p - floor(p);
     vec4 sum = vec4(0.0);
     for (int k = 0; k < 4; k++) {
         ivec2 d = ivec2(k & 1, k >> 1);
-        vec4 t = texelFetch(tex, clamp(i + d, ivec2(0), n - 1), 0);
+        vec4 t = texel_at(clamp(i + d, ivec2(0), n - 1));
         float w = mix(1.0 - f.x, f.x, float(d.x)) * mix(1.0 - f.y, f.y, float(d.y)) * t.a;
         sum += vec4(t.rgb * w, w);
     }
@@ -868,8 +878,8 @@ vec4 opaque(vec2 at) {
 vec4 flat_texel(vec2 at, vec2 centre) {
     // unfiltered: the texel at the centre, colour and alpha (the texel at `at` may be another,
     // a transparent one: its colour is the colour key's, magenta edges in the menus)
-    if (filtered == 0) return texture(tex, centre);
-    float a = texture(tex, centre).a;
+    if (filtered == 0) return texel(centre);
+    float a = texel(centre).a;
     // where all texels around `at` are transparent but the centre's are not: the centre's
     vec4 sum = opaque(at);
     if (sum.a == 0.0) sum = opaque(centre);
@@ -887,7 +897,7 @@ void main() {
     vec2 o = clamp(g, lo, hi) - g;
     vec2 at = uv + o.x * ux + o.y * uy;
     vec2 m = clamp(floor(g + 0.5), lo, hi) - g;
-    vec4 t = textured == 0 ? vec4(1.0) : bounds.x > -1e29 ? flat_texel(at, uv + m.x * ux + m.y * uy) : texture(tex, at);
+    vec4 t = textured == 0 ? vec4(1.0) : bounds.x > -1e29 ? flat_texel(at, uv + m.x * ux + m.y * uy) : texel(at);
     // a stage without a texture passes the colour on (as Wine does): the game's fade quad
     // (black, alpha 0, alpha op "texture") is to be invisible, not opaque black
     vec4 c = textured == 0 ? diffuse : clamp(vec4(op(color_op, t).rgb, op(alpha_op, t).a), 0.0, 1.0);
@@ -904,8 +914,78 @@ void main() {
 }
 "#;
 
+/// Before `FS`: one texture, and the alpha operation and test the same for the whole draw.
+const ONE_TEXTURE: &str = r#"
+uniform sampler2D tex;
+uniform int textured;
+uniform ivec3 alpha_op;
+uniform int alpha_func;
+uniform float alpha_ref;
+vec4 texel(vec2 at) { return texture(tex, at); }
+vec4 texel_at(ivec2 at) { return texelFetch(tex, at, 0); }
+ivec2 texels() { return textureSize(tex, 0); }
+"#;
+
+/// Textures a draw may have (`Render::slot`), and the first of the texture units they are bound to
+/// (0 is for loading and for programs with one texture, 1 and 2 are `models`' buffers). Every
+/// OpenGL 3.3 has 16 for the fragment shader.
+const SLOTS: usize = 12;
+const FIRST_UNIT: u32 = 3;
+
+/// Before `FS`: the texture (`slot`, -1: none) and the alpha test are each triangle's own, so that
+/// draws which differ only in them are one; with `alpha_op` the alpha operation too. GLSL 3.3 takes
+/// only constants to choose a sampler, hence the switch.
+fn many_textures(alpha_op: bool) -> String {
+    let choose = |what: &str| (0..SLOTS).map(|k| format!("    case {k}: return {};\n", what.replace('#', &k.to_string()))).collect::<String>();
+    format!(
+        "uniform sampler2D tex[{SLOTS}];
+flat in int slot;
+flat in int alpha_func;
+flat in float alpha_ref;
+{} ivec3 alpha_op;
+#define textured (slot + 1)
+vec4 texel(vec2 at) {{
+    switch (slot) {{
+{}    default: return vec4(1.0);
+    }}
+}}
+vec4 texel_at(ivec2 at) {{
+    switch (slot) {{
+{}    default: return vec4(1.0);
+    }}
+}}
+ivec2 texels() {{
+    switch (slot) {{
+{}    default: return ivec2(1);
+    }}
+}}
+",
+        if alpha_op { "flat in" } else { "uniform" },
+        choose("texture(tex[#], at)"),
+        choose("texelFetch(tex[#], at, 0)"),
+        choose("textureSize(tex[#], 0)"),
+    )
+}
+
+/// A program of `vs` and the device's fragment shader in which the texture and the alpha test may
+/// differ from triangle to triangle, with `alpha_op` the alpha operation too: the vertex shader has
+/// them as outputs (`flat out`: `int slot`, from `Render::slot`, `int alpha_func`, `float
+/// alpha_ref`, `ivec3 alpha_op`).
+pub(super) fn many_program(gl: &glow::Context, vs: &str, alpha_op: bool) -> OwnProgram {
+    let prog = super::gl::compile(gl, vs, &format!("{}{FS}", many_textures(alpha_op)));
+    let mut u = Uniforms::of(gl, prog);
+    let units: Vec<i32> = (0..SLOTS as i32).map(|k| FIRST_UNIT as i32 + k).collect();
+    unsafe {
+        gl.use_program(Some(prog));
+        gl.uniform_1_i32_slice(u.tex.take().as_ref(), &units);
+    }
+    // the program in use is another now
+    super::gl::TOUCHED.store(true, std::sync::atomic::Ordering::Relaxed);
+    OwnProgram { prog, u }
+}
+
 #[derive(Clone, Copy)]
-struct Uniforms {
+pub(super) struct Uniforms {
     size: Option<glow::UniformLocation>,
     origin: Option<glow::UniformLocation>,
     pixel: Option<glow::UniformLocation>,
@@ -953,7 +1033,7 @@ struct Tex {
 }
 
 /// The GL side of the device: the render target's framebuffer, and the textures.
-struct Render {
+pub(super) struct Render {
     target: u32,
     /// the target's size (the game's pixels) and the framebuffer's (`phys`)
     size: (u32, u32),
@@ -991,11 +1071,21 @@ struct Render {
     applied: Option<(glow::Program, Pipe)>,
     bound: bool,
     cache: Cache,
+    /// what each slot's texture unit has: the texture and how it is sampled (`sampling`); which of
+    /// them waiting draws use (a bit each), where to look for the next free one
+    slots: [Option<(glow::Texture, [i32; 5])>; SLOTS],
+    slots_used: u32,
+    slot_next: usize,
+    samplers: HashMap<[i32; 5], glow::Sampler>,
     /// draws not sent to GL yet: consecutive ones with the same state are drawn as one
     /// (a mission picture has ~1500 small ones)
     batch: Option<Pipe>,
     /// the waiting draws' vertices (kept: no allocation a batch)
     batch_verts: Vec<Vertex>,
+    /// the models' side, with models waiting to be drawn (only when no draws of `batch` wait)
+    models: Option<Box<super::models::Models>>,
+    /// the same for the blocks of land: of the three only one has draws waiting
+    land: Option<Box<super::land::Land>>,
     /// `vbo` as a ring: its size in bytes and where the next batch goes. Each batch is written
     /// behind the last with glBufferSubData; only a full ring is given new storage (a new
     /// buffer every batch made the driver allocate ~200 times a picture)
@@ -1135,7 +1225,7 @@ fn moves(prev: &Rec, cur: &Rec) -> Vec<Option<From>> {
 
 /// A hash for guest addresses (looked up at every draw): Fibonacci hashing instead of SipHash.
 #[derive(Default)]
-struct AddrHasher(u64);
+pub struct AddrHasher(u64);
 
 impl std::hash::Hasher for AddrHasher {
     fn finish(&self) -> u64 {
@@ -1151,7 +1241,7 @@ impl std::hash::Hasher for AddrHasher {
     }
 }
 
-type AddrHash = std::hash::BuildHasherDefault<AddrHasher>;
+pub type AddrHash = std::hash::BuildHasherDefault<AddrHasher>;
 
 /// Whether the front end's pictures are recorded for pictures between its steps
 /// (`menu_step`, `menu_between`): not used by Black & White.
@@ -1159,12 +1249,40 @@ const RECORD_MENU: bool = false;
 
 /// The state a draw depends on: drawn together when equal.
 #[derive(Clone, Copy, PartialEq)]
-struct Pipe {
+pub(super) struct Pipe {
     mode: u32,
     tex: Option<glow::Texture>,
     rs: [u32; 64],
     ts: [u32; 32],
     viewport: [u32; 4],
+}
+
+impl Pipe {
+    /// Only what a draw of a program with many textures depends on: no texture, addressing or alpha
+    /// test (the triangles' own), no states of something switched off, no unknown ones.
+    fn merged(&self) -> Pipe {
+        let (r, t) = (&self.rs, &self.ts);
+        let (mut rs, mut ts) = ([0; 64], [0; 32]);
+        let mut keep = |on: bool, list: &[usize]| {
+            if on {
+                list.iter().for_each(|&k| rs[k] = r[k]);
+            }
+        };
+        keep(true, &[RS_CULLMODE, RS_ZENABLE, RS_ALPHABLENDENABLE, RS_FOGENABLE, RS_SPECULARENABLE]);
+        keep(r[RS_ZENABLE] != 0, &[RS_ZWRITEENABLE, RS_ZFUNC]);
+        keep(r[RS_ALPHABLENDENABLE] != 0, &[RS_SRCBLEND, RS_DESTBLEND]);
+        keep(r[RS_FOGENABLE] != 0, &[RS_FOGCOLOR, RS_FOGTABLEMODE, RS_FOGTABLESTART, RS_FOGTABLEEND, RS_FOGTABLEDENSITY]);
+        let factor = [TSS_COLOROP, TSS_ALPHAOP].iter().any(|&k| t[k] == 14 || t[k + 1] & 15 == 3 || t[k + 2] & 15 == 3);
+        keep(factor, &[RS_TEXTUREFACTOR]);
+        ts[TSS_COLOROP..=TSS_ALPHAARG2].copy_from_slice(&t[TSS_COLOROP..=TSS_ALPHAARG2]);
+        ts[TSS_MAGFILTER] = t[TSS_MAGFILTER];
+        Pipe { mode: self.mode, tex: None, rs, ts, viewport: self.viewport }
+    }
+
+    /// The alpha test's function (8, always, when it is off) and reference.
+    fn alpha_test(&self) -> (u32, u32) {
+        (if self.rs[RS_ALPHATESTENABLE] != 0 { self.rs[RS_ALPHAFUNC] & 15 } else { 8 }, self.rs[RS_ALPHAREF] & 0xff)
+    }
 }
 
 thread_local! {
@@ -1304,7 +1422,7 @@ pub fn menu_between(t: f32) {
 /// the device's (`diffuse`, `specular`, `uv`, `eye`); `size` is the target's size.
 pub struct OwnProgram {
     pub prog: glow::Program,
-    u: Uniforms,
+    pub(super) u: Uniforms,
 }
 
 /// A uniform of an own program (`own_program`) that remembers its value and is sent again
@@ -1337,7 +1455,7 @@ impl Uniform {
 }
 
 pub fn own_program(gl: &glow::Context, vs: &str) -> OwnProgram {
-    let prog = super::gl::compile(gl, vs, FS);
+    let prog = super::gl::compile(gl, vs, &format!("{ONE_TEXTURE}{FS}"));
     OwnProgram { prog, u: Uniforms::of(gl, prog) }
 }
 
@@ -1372,6 +1490,70 @@ impl Own<'_> {
         let pipe = Pipe { mode: glow::TRIANGLES, tex, rs, ts: self.st.tss[0], viewport: self.st.viewport };
         self.r.apply(self.gl, p.prog, &p.u, &pipe);
     }
+}
+
+/// The alpha test's function and reference, and the alpha operation with its two arguments.
+#[derive(Clone, Copy)]
+pub struct Alpha {
+    pub func: u32,
+    pub reference: u32,
+    pub op: [u32; 3],
+}
+
+/// Queue a model (`models.rs`) with the device's current states, in order with the device's
+/// draws: `cull`: the triangles counter-clockwise on the screen left out, whatever the device's
+/// state is.
+pub fn draw_model(cull: bool, mesh: super::models::Mesh) {
+    with_render(|r, st, gl| {
+        if r.batch.is_some() {
+            r.flush_batch(gl);
+        }
+        r.flush_land(gl);
+        let tex = if st.tex[0] != 0 { r.texture(gl, st.tex[0]) } else { None };
+        let mut rs = [0; 64];
+        rs.copy_from_slice(&st.rs[..64]);
+        rs[RS_CULLMODE] = if cull { 3 } else { 1 };
+        let state = Pipe { mode: glow::TRIANGLES, tex, rs, ts: st.tss[0], viewport: st.viewport };
+        // the alpha test and operation change from tree to tree (they fade with the distance): the
+        // model's own, so that models which only differ in them are drawn together
+        let ((func, reference), ts) = (state.alpha_test(), &state.ts);
+        let alpha = Alpha { func, reference, op: [ts[TSS_ALPHAOP], ts[TSS_ALPHAARG1], ts[TSS_ALPHAARG2]] };
+        let mut pipe = state.merged();
+        pipe.ts[TSS_ALPHAOP..=TSS_ALPHAARG2].fill(0);
+        let mut m = r.models.take().unwrap_or_else(|| Box::new(super::models::Models::new(gl)));
+        m.queue(r, gl, pipe, &state, mesh, alpha);
+        r.models = Some(m);
+        if let Some(rec) = &mut r.rec {
+            rec.broken = true;
+        }
+        r.ahead = true;
+    });
+}
+
+/// Queue a pass of a block of land (`land.rs`) with the device's current states, in order with the
+/// device's draws, its triangles counter-clockwise on the screen left out.
+pub(super) fn draw_land(pass: super::land::Pass) {
+    with_render(|r, st, gl| {
+        if r.batch.is_some() {
+            r.flush_batch(gl);
+        }
+        if let Some(mut m) = r.models.take() {
+            m.flush(r, gl);
+            r.models = Some(m);
+        }
+        let tex = if st.tex[0] != 0 { r.texture(gl, st.tex[0]) } else { None };
+        let mut rs = [0; 64];
+        rs.copy_from_slice(&st.rs[..64]);
+        rs[RS_CULLMODE] = 3;
+        let state = Pipe { mode: glow::TRIANGLES, tex, rs, ts: st.tss[0], viewport: st.viewport };
+        let mut l = r.land.take().unwrap_or_else(|| Box::new(super::land::Land::new(gl)));
+        l.queue(r, gl, state.merged(), &state, state.alpha_test(), pass);
+        r.land = Some(l);
+        if let Some(rec) = &mut r.rec {
+            rec.broken = true;
+        }
+        r.ahead = true;
+    });
 }
 
 /// Draw something of our own into the render target, in order with the device's draws.
@@ -1474,8 +1656,7 @@ fn widen(r @ [x, y, w, h]: [u32; 4], size: (u32, u32), m: f32) -> [f32; 4] {
 
 impl Render {
     fn new(gl: &glow::Context) -> Render {
-        let prog = super::gl::compile(gl, VS, FS);
-        let u = Uniforms::of(gl, prog);
+        let OwnProgram { prog, u } = many_program(gl, VS, false);
         unsafe {
             let vao = gl.create_vertex_array().expect("GL vertex array");
             let vbo = gl.create_buffer().expect("GL buffer");
@@ -1492,6 +1673,8 @@ impl Render {
             gl.vertex_attrib_pointer_f32(3, 4, glow::UNSIGNED_BYTE, true, stride, 28);
             gl.enable_vertex_attrib_array(4);
             gl.vertex_attrib_pointer_f32(4, 4, glow::FLOAT, false, stride, 32);
+            gl.enable_vertex_attrib_array(5);
+            gl.vertex_attrib_pointer_i32(5, 1, glow::UNSIGNED_INT, stride, 48);
             gl.bind_vertex_array(None);
             let low = super::gl::texture(gl, false);
             Render {
@@ -1519,8 +1702,14 @@ impl Render {
                 applied: None,
                 bound: false,
                 cache: Cache::default(),
+                slots: [None; SLOTS],
+                slots_used: 0,
+                slot_next: 0,
+                samplers: HashMap::new(),
                 batch: None,
                 batch_verts: Vec::with_capacity(1 << 14),
+                models: None,
+                land: None,
                 vbo_size: 0,
                 vbo_at: 0,
                 rec: None,
@@ -1806,9 +1995,14 @@ impl Render {
             }
             // v = 0 is the top row, GL's t = 0 the first row
             let px = rgba(&info, false);
+            let touched = super::gl::TOUCHED.load(std::sync::atomic::Ordering::Relaxed);
             super::gl::upload(gl, t.tex, &px, info.w, info.h);
             // always, so that a change of the texture filter never meets a texture without them
             unsafe { gl.generate_mipmap(glow::TEXTURE_2D) };
+            // the shadows are loaded every picture: of what GL has only unit 0's texture changed
+            super::gl::TOUCHED.store(touched || self.cache.program.is_none(), std::sync::atomic::Ordering::Relaxed);
+            self.cache.tex = None;
+            self.applied = None;
             t.stamp = info.stamp;
             dump(surface, &px, info.w, info.h);
         }
@@ -1849,7 +2043,7 @@ impl Render {
         let (w, h) = (info.w as f32, info.h as f32);
         let (u0, v0, u1, v1) = (sr[0] as f32 / w, sr[1] as f32 / h, sr[2] as f32 / w, sr[3] as f32 / h);
         let bounds = [dr[0] as f32, dr[1] as f32, dr[2] as f32 - 1.0, dr[3] as f32 - 1.0];
-        let v = |x, y, u, v| Vertex { pos: [x, y, 0.0, 1.0], uv: [u, v], diffuse: !0, specular: 0, bounds };
+        let v = |x, y, u, v| Vertex { pos: [x, y, 0.0, 1.0], uv: [u, v], diffuse: !0, specular: 0, bounds, how: 0 };
         let quad = [v(x0, y0, u0, v0), v(x1, y0, u1, v0), v(x0, y1, u0, v1), v(x1, y0, u1, v0), v(x1, y1, u1, v1), v(x0, y1, u0, v1)];
         if let Some(rec) = &mut self.rec {
             rec.used.insert(t.tex);
@@ -1860,11 +2054,62 @@ impl Render {
 
     /// Queue vertices to draw with `pipe`: they join the waiting ones when its state is theirs.
     fn queue(&mut self, gl: &glow::Context, pipe: Pipe, verts: &[Vertex]) {
-        if self.batch != Some(pipe) {
+        let state = pipe.merged();
+        if self.batch != Some(state) {
             self.flush_batch(gl);
-            self.batch = Some(pipe);
+            self.batch = Some(state);
         }
-        self.batch_verts.extend_from_slice(verts);
+        let slot = self.slot(gl, &pipe).unwrap_or_else(|| {
+            self.flush_batch(gl);
+            self.batch = Some(state);
+            self.slot(gl, &pipe).expect("no draw waits")
+        });
+        let (func, reference) = pipe.alpha_test();
+        let how = (slot + 1) as u32 | func << 8 | reference << 16;
+        self.batch_verts.extend(verts.iter().map(|v| Vertex { how, ..*v }));
+    }
+
+    /// The slot with `pipe`'s texture (-1: it has none), bound if it is not yet. None: waiting draws
+    /// use all slots, they must be drawn first (and none of them is free until then).
+    pub(super) fn slot(&mut self, gl: &glow::Context, pipe: &Pipe) -> Option<i32> {
+        let Some(tex) = pipe.tex else { return Some(-1) };
+        let want = Some((tex, self.cache.sampling(gl, &pipe.ts)));
+        let k = match self.slots.iter().position(|s| *s == want) {
+            Some(k) => k,
+            None => {
+                let k = (0..SLOTS).map(|i| (self.slot_next + i) % SLOTS).find(|k| self.slots_used >> k & 1 == 0)?;
+                let how = want.unwrap().1;
+                let sampler = *self.samplers.entry(how).or_insert_with(|| unsafe {
+                    let s = gl.create_sampler().expect("GL sampler");
+                    for (name, v) in [glow::TEXTURE_MAG_FILTER, glow::TEXTURE_MIN_FILTER, glow::TEXTURE_WRAP_S, glow::TEXTURE_WRAP_T].into_iter().zip(how) {
+                        gl.sampler_parameter_i32(s, name, v);
+                    }
+                    if how[4] > 1 {
+                        gl.sampler_parameter_f32(s, glow::TEXTURE_MAX_ANISOTROPY, how[4] as f32);
+                    }
+                    s
+                });
+                unsafe {
+                    let unit = FIRST_UNIT + k as u32;
+                    gl.active_texture(glow::TEXTURE0 + unit);
+                    gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                    if self.slots[k].is_none_or(|s| s.1 != how) {
+                        gl.bind_sampler(unit, Some(sampler));
+                    }
+                    gl.active_texture(glow::TEXTURE0);
+                }
+                self.slots[k] = want;
+                self.slot_next = k + 1;
+                k
+            }
+        };
+        self.slots_used |= 1 << k;
+        Some(k as i32)
+    }
+
+    /// No draw waits: every slot is free.
+    pub(super) fn free_slots(&mut self) {
+        self.slots_used = 0;
     }
 
     /// Queue a draw: it joins the waiting ones when its state is theirs.
@@ -1933,8 +2178,20 @@ impl Render {
         self.rec = rec;
     }
 
+    fn flush_land(&mut self, gl: &glow::Context) {
+        if let Some(mut l) = self.land.take() {
+            l.flush(self, gl);
+            self.land = Some(l);
+        }
+    }
+
     /// Draw the waiting draws.
     fn flush_batch(&mut self, gl: &glow::Context) {
+        self.flush_land(gl);
+        if let Some(mut m) = self.models.take() {
+            m.flush(self, gl);
+            self.models = Some(m);
+        }
         let Some(pipe) = self.batch.take() else { return };
         if self.batch_verts.is_empty() {
             return;
@@ -1962,13 +2219,14 @@ impl Render {
         }
         self.vbo_at += len;
         self.batch_verts.clear();
+        self.free_slots();
     }
 
     /// Set GL up to draw into the target with `pipe`'s state, by `prog` (a vertex shader with
     /// the device's fragment shader; `u` its uniforms). Only what differs from what GL has is
     /// sent (`Cache`): draws of the device, the ground and the objects take turns, and each GL
     /// call costs the driver's thread.
-    fn apply(&mut self, gl: &glow::Context, prog: glow::Program, u: &Uniforms, pipe: &Pipe) {
+    pub(super) fn apply(&mut self, gl: &glow::Context, prog: glow::Program, u: &Uniforms, pipe: &Pipe) {
         self.lost();
         if self.bound && self.applied == Some((prog, *pipe)) {
             return;
@@ -1993,23 +2251,7 @@ impl Render {
                     gl.bind_texture(glow::TEXTURE_2D, Some(t));
                     c.tex = Some(t);
                 }
-                let filter = |f: u32| if f >= 2 { glow::LINEAR } else { glow::NEAREST } as i32;
-                let wrap = |a: u32| match a {
-                    2 => glow::MIRRORED_REPEAT,
-                    3 | 4 => glow::CLAMP_TO_EDGE,
-                    _ => glow::REPEAT,
-                } as i32;
-                // The port's texture filter (`display::texture_filter`): a linear minification
-                // reads the mipmaps (`texture` makes them), anisotropic as far as GL allows.
-                // Point sampling (blits, the game's own choice) stays as it is.
-                let choice = super::display::texture_filter();
-                let smooth = ts[TSS_MINFILTER] >= 2 && choice >= 1;
-                let min = if smooth { glow::LINEAR_MIPMAP_LINEAR as i32 } else { filter(ts[TSS_MINFILTER]) };
-                if c.max_aniso == 0.0 {
-                    c.max_aniso = gl.get_parameter_f32(glow::MAX_TEXTURE_MAX_ANISOTROPY).max(1.0);
-                }
-                let aniso = if smooth { (choice as f32).clamp(1.0, c.max_aniso) as i32 } else { 1 };
-                let want = [filter(ts[TSS_MAGFILTER]), min, wrap(ts[TSS_ADDRESSU]), wrap(ts[TSS_ADDRESSV]), aniso];
+                let want = c.sampling(gl, ts);
                 let have = c.tex_params.entry(t).or_insert([-1; 5]);
                 for (k, name) in [glow::TEXTURE_MAG_FILTER, glow::TEXTURE_MIN_FILTER, glow::TEXTURE_WRAP_S, glow::TEXTURE_WRAP_T, glow::TEXTURE_MAX_ANISOTROPY]
                     .into_iter()
@@ -2179,6 +2421,30 @@ struct Cache {
     scissor: Option<[u32; 4]>,
 }
 
+impl Cache {
+    /// How a texture is sampled with the stage states `ts`: magnification and minification filter,
+    /// wrap s and t, anisotropy.
+    fn sampling(&mut self, gl: &glow::Context, ts: &[u32; 32]) -> [i32; 5] {
+        let filter = |f: u32| if f >= 2 { glow::LINEAR } else { glow::NEAREST } as i32;
+        let wrap = |a: u32| match a {
+            2 => glow::MIRRORED_REPEAT,
+            3 | 4 => glow::CLAMP_TO_EDGE,
+            _ => glow::REPEAT,
+        } as i32;
+        // The port's texture filter (`display::texture_filter`): a linear minification
+        // reads the mipmaps (`texture` makes them), anisotropic as far as GL allows.
+        // Point sampling (blits, the game's own choice) stays as it is.
+        let choice = super::display::texture_filter();
+        let smooth = ts[TSS_MINFILTER] >= 2 && choice >= 1;
+        let min = if smooth { glow::LINEAR_MIPMAP_LINEAR as i32 } else { filter(ts[TSS_MINFILTER]) };
+        if self.max_aniso == 0.0 {
+            self.max_aniso = unsafe { gl.get_parameter_f32(glow::MAX_TEXTURE_MAX_ANISOTROPY) }.max(1.0);
+        }
+        let aniso = if smooth { (choice as f32).clamp(1.0, self.max_aniso) as i32 } else { 1 };
+        [filter(ts[TSS_MAGFILTER]), min, wrap(ts[TSS_ADDRESSU]), wrap(ts[TSS_ADDRESSV]), aniso]
+    }
+}
+
 /// The values of the device's fragment shader's uniforms.
 #[derive(Clone, Copy, PartialEq)]
 struct FsUniforms {
@@ -2305,6 +2571,7 @@ fn draw(kind: u32, fvf: u32, verts: u32, n: u32, seq: &[u32]) {
             diffuse: diffuse.map_or(0xffff_ffff, |o| m.rd32(a + o)),
             specular: specular.map_or(0xff00_0000, |o| m.rd32(a + o)),
             bounds: UNBOUNDED,
+            how: 0,
         }
     };
     let len = seq.len();

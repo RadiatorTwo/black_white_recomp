@@ -25,6 +25,7 @@ pub mod kernel32;
 pub mod land;
 pub mod lionhead;
 pub mod misc;
+pub mod models;
 pub mod msacm;
 pub mod options;
 pub mod sample;
@@ -949,12 +950,20 @@ fn find_import(dll: &str, name: &str) -> Option<&'static Import> {
 /// Game functions replaced by our own (`jit::compile`).
 pub fn hooks(title: Title) -> &'static [(u32, rt::Hook)] {
     match title {
-        Title::BlackWhite => &[(land::HOOK, land::block)],
+        Title::BlackWhite => &[(land::HOOK, land::block), (models::FLAT, models::flat), (models::LIT, models::lit), (models::PLACED, models::placed)],
         // It puts code of its own before CreateFileA and GetFileAttributesA that looks in the
         // main game's folder for files missing in the add-on's: hand-written (returns with
         // `jmp edx`, which the recompiled code cannot follow). `kernel32::in_main_game` does it.
         // In the EXE, LHaudiodllR and ScriptLibraryR.
-        Title::CreatureIsle => &[(land::HOOK_ISLE, land::block), (0x8c_d0d0, just_return), (0x1011_f5b0, just_return), (0x1062_2220, just_return)],
+        Title::CreatureIsle => &[
+            (land::HOOK_ISLE, land::block),
+            (models::FLAT_ISLE, models::flat),
+            (models::LIT_ISLE, models::lit),
+            (models::PLACED_ISLE, models::placed),
+            (0x8c_d0d0, just_return),
+            (0x1011_f5b0, just_return),
+            (0x1062_2220, just_return),
+        ],
     }
 }
 

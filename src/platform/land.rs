@@ -10,13 +10,13 @@
 //! them do nothing) its DrawIndexedPrimitive calls come to `draw`, which tells the pass by where
 //! it was called from.
 
-use super::d3d::{self, OwnProgram};
+use super::d3d::{self, OwnProgram, Pipe, Render};
 use super::mem;
 use crate::game::Title;
 use crate::image::Image;
 use crate::rt::{Cpu, EAX, EDI, ESP};
 use glow::HasContext;
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -28,29 +28,37 @@ pub const HOOK_ISLE: u32 = place(HOOK, Title::CreatureIsle);
 /// Where the running program has what lies at `a` in the main game. The addresses here are the
 /// main game's; the add-on has the same code and tables, moved by as much within each of these
 /// parts (every address used here was compared, instruction by instruction).
-const fn place(a: u32, title: Title) -> u32 {
+pub(super) const fn place(a: u32, title: Title) -> u32 {
     if matches!(title, Title::BlackWhite) {
         return a;
     }
     a + match a {
-        0x7a_1800..=0x7a_18ff => 0x1_8110,
+        0x7a_1800..=0x7a_19ff => 0x1_8110,
+        0x80_a9cb..=0x80_aa42 => 0x1_ccf0,
+        0x82_f810 => 0x1_d3d0,
+        0x84_ba90..=0x84_c3bf => 0x1_d970,
+        0x85_6d40..=0x85_b243 => 0x1_ed30,
         0x87_4aa0..=0x87_92df => 0x1_f120,
         0x8a_a398 => 0x2_afec,
         0x8a_b270..=0x8a_b418 => 0x2_b078,
         0x8c_f1c0 => 0x2_d84c,
         0x8d_151c => 0x2_e288,
         0x9a_3c14..=0x9a_3c18 => 0x7_0368,
-        0xc3_720c..=0xc3_7bff => 0x7_3580,
+        0xc3_720c..=0xc3_7d8c => 0x7_3580,
+        0xc3_86ec => 0x7_35f0,
+        0xc3_9264 => 0x7_35c4,
         0xe4_37e0..=0xe8_39f4 => 0x8_8920,
-        0xe9_a130..=0xea_9ea8 => 0x8_4960,
+        0xe9_a130..=0xea_9eb8 => 0x8_4960,
         0xec_a628..=0xed_d90c => 0x8_4980,
-        0xfa_92dc..=0xfa_93a0 => 0x8_4a68,
+        0xf0_3140..=0xf0_5180 => 0x8_4a60,
+        0xfa_92dc => 0x8_4a68,
+        0xfa_9398..=0xfa_a7e0 => 0x8_4a6c,
         _ => panic!("no address of the add-on"),
     }
 }
 
 /// `place` in the running program.
-fn at(a: u32) -> u32 {
+pub(super) fn at(a: u32) -> u32 {
     place(a, super::title())
 }
 
@@ -133,7 +141,6 @@ pub fn report() -> &'static str {
 
 thread_local! {
     static BLOCK: Cell<Block> = const { Cell::new(Block { at: 0, ready: false, slot: 0, first: 0, count: 0 }) };
-    static LAND: RefCell<Option<Land>> = const { RefCell::new(None) };
 }
 
 /// The block being drawn: its address, and once `ready` its cells' place in the buffer and its
@@ -147,11 +154,36 @@ struct Block {
     count: usize,
 }
 
+/// Does a creature's shadow lie on the block? The game draws it right after the block (0x878350)
+/// with the corners its own loops left behind: such a block stays theirs. The tests are those of
+/// 0x7ff6bf: the shadow is in use, and its rectangle on the land meets the block's.
+fn shadowed(block: u32) -> bool {
+    let m = mem();
+    let f = |a: u32| f32::from_bits(m.rd32(a));
+    // the picture in the water has no such shadows
+    if m.rd32(at(0xfa_92dc)) != 0 {
+        return false;
+    }
+    let size = f(at(0x8d_151c));
+    let from = |k: u32| m.rd32(block + k) as i32;
+    let (x, z) = (from(0x914), from(0x918));
+    let meets = |n: i32, low: f32, high: f32| n as f32 * size <= high && (n + 1) as f32 * size >= low;
+    let mut s = m.rd32(at(0xfa_a7e0));
+    while s != 0 {
+        let used = m.rd32(s + 8) != 0 && m.rd32(s + 0x10) != 0;
+        if used && meets(x, f(s + 0x2c), f(s + 0x34)) && meets(z, f(s + 0x30), f(s + 0x38)) {
+            return true;
+        }
+        s = m.rd32(s + 4);
+    }
+    false
+}
+
 /// A block of land (edi) is to be drawn: eax 1 if we do it. For the game there are no corners
 /// and one triangle, whose corner is not transparent (else it leaves out the coast's pass).
 pub fn block(c: &mut Cpu) {
     c.r[ESP] += 4;
-    if choice() == "cpu" || !ON.load(Relaxed) {
+    if choice() == "cpu" || !ON.load(Relaxed) || shadowed(c.r[EDI]) {
         c.r[EAX] = 0;
         return;
     }
@@ -182,14 +214,13 @@ pub fn draw(verts: u32, n: u32, idx: u32, from: u32) -> bool {
         0x87_92cb => Pass::Over,
         _ => return false,
     };
-    d3d::own_draw(|o| {
-        LAND.with_borrow_mut(|l| l.get_or_insert_with(|| Land::new(o.gl)).draw(o, pass));
-    });
+    d3d::draw_land(pass);
+    super::sample::DRAWS.fetch_add(1, Relaxed);
     true
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Pass {
+pub enum Pass {
     /// before the ground, with a matrix for its texture (0x878f70)
     Under,
     /// the detail texture alone
@@ -219,16 +250,21 @@ impl Flat {
 }
 
 const VS: &str = r#"
-layout(location = 0) in uvec4 bgrl;
-layout(location = 1) in uvec4 cell;
+// the blocks' cells: blue, green, red, light; height, -, flags
+uniform usamplerBuffer cells;
+// five a pass of a block: see `pass` in Land::pass_of; then the block's place in `cells`, the
+// texture's slot, the alpha test (function, 8 bits of reference)
+uniform samplerBuffer rows;
 layout(std140) uniform Light { uvec4 light[64]; };
 uniform vec2 size;
 uniform vec2 origin;
-// see Land::draw
+// see Land::world
 uniform vec4 world[8];
-uniform vec4 pass[4];
 invariant gl_Position;
 flat out vec4 bounds;
+flat out int slot;
+flat out int alpha_func;
+flat out float alpha_ref;
 centroid out vec4 diffuse;
 centroid out vec4 specular;
 centroid out vec2 uv;
@@ -239,7 +275,19 @@ vec4 argb(uint v) {
 }
 
 void main() {
+    // each pass of a block has its own 289 corners: which it is, and which of its corners
+    int row = 5 * (gl_VertexID / 289);
     int n = gl_VertexID % 289;
+    vec4 pass[4];
+    for (int k = 0; k < 4; k++) pass[k] = texelFetch(rows, row + k);
+    vec4 info = texelFetch(rows, row + 4);
+    slot = int(info.y);
+    int test = int(info.z);
+    alpha_func = test >> 8;
+    alpha_ref = float(test & 255);
+    uvec2 c = texelFetch(cells, int(info.x) * 289 + n).xy;
+    uvec4 bgrl = uvec4(c.x, c.x >> 8, c.x >> 16, c.x >> 24) & 255u;
+    uvec4 cell = uvec4(c.y & 255u);
     vec3 at = vec3(n % 17, n / 17, 1.0);
     // up to 3 the land is the sea's height
     float height = cell.x > 3u ? float(cell.x) * world[3].w : 0.0;
@@ -296,13 +344,20 @@ struct Slot {
 const SLOTS: usize = 1024;
 const ROOM: usize = 4 << 20;
 
-struct Land {
+/// Vec4s of a pass, and passes the buffer of them has room for.
+const ROW: usize = 5;
+const ROWS: usize = 1 << 13;
+/// The texture units of the cells and of the passes (behind the textures', see `d3d::many_program`).
+const CELLS_UNIT: u32 = 15;
+const ROWS_UNIT: u32 = 16;
+
+/// The GL side of the land, and the passes of blocks waiting to be drawn together.
+pub struct Land {
     prog: OwnProgram,
     world: Option<glow::UniformLocation>,
-    pass: Option<glow::UniformLocation>,
-    /// what these have
+    /// what it has, and what the waiting ones need
     world_is: [f32; 32],
-    pass_is: [f32; 16],
+    world_next: [f32; 32],
     /// the 256 colours of the light
     light: glow::Buffer,
     light_is: Vec<u8>,
@@ -312,12 +367,39 @@ struct Land {
     slots: HashMap<u32, Slot>,
     /// indices used
     used: usize,
+    /// the passes' buffer, written on and on (new storage when full), and where the next goes
+    rows: glow::Buffer,
+    row_at: usize,
+    /// what waits: the state it is drawn with, the passes, the blocks' places, their triangles
+    pipe: Option<Pipe>,
+    waiting: Vec<[f32; 4 * ROW]>,
+    places: Vec<usize>,
+    counts: Vec<i32>,
+    starts: Vec<usize>,
 }
 
 impl Land {
-    fn new(gl: &glow::Context) -> Land {
-        let prog = d3d::own_program(gl, VS);
+    pub fn new(gl: &glow::Context) -> Land {
+        let prog = d3d::many_program(gl, VS, false);
         unsafe {
+            // the shader's two buffers stay bound to texture units nothing else uses
+            gl.use_program(Some(prog.prog));
+            let fetched = |unit: u32, name: &str, format: u32, bytes: usize| {
+                let b = gl.create_buffer().expect("GL buffer");
+                gl.bind_buffer(glow::TEXTURE_BUFFER, Some(b));
+                gl.buffer_data_size(glow::TEXTURE_BUFFER, bytes as i32, glow::DYNAMIC_DRAW);
+                let t = gl.create_texture().expect("GL texture");
+                gl.active_texture(glow::TEXTURE0 + unit);
+                gl.bind_texture(glow::TEXTURE_BUFFER, Some(t));
+                gl.tex_buffer(glow::TEXTURE_BUFFER, format, Some(b));
+                gl.uniform_1_i32(gl.get_uniform_location(prog.prog, name).as_ref(), unit as i32);
+                b
+            };
+            let cells = fetched(CELLS_UNIT, "cells", glow::RG32UI, SLOTS * CELL_BYTES);
+            let rows = fetched(ROWS_UNIT, "rows", glow::RGBA32F, ROWS * ROW * 16);
+            gl.active_texture(glow::TEXTURE0);
+            // the program in use is another now
+            super::gl::TOUCHED.store(true, Relaxed);
             let light = gl.create_buffer().expect("GL buffer");
             gl.bind_buffer(glow::UNIFORM_BUFFER, Some(light));
             gl.buffer_data_size(glow::UNIFORM_BUFFER, 1024, glow::DYNAMIC_DRAW);
@@ -327,13 +409,6 @@ impl Land {
             }
             let vao = gl.create_vertex_array().expect("GL vertex array");
             gl.bind_vertex_array(Some(vao));
-            let cells = gl.create_buffer().expect("GL buffer");
-            gl.bind_buffer(glow::ARRAY_BUFFER, Some(cells));
-            gl.buffer_data_size(glow::ARRAY_BUFFER, (SLOTS * CELL_BYTES) as i32, glow::DYNAMIC_DRAW);
-            for k in 0..2 {
-                gl.enable_vertex_attrib_array(k);
-                gl.vertex_attrib_pointer_i32(k, 4, glow::UNSIGNED_BYTE, 8, 4 * k as i32);
-            }
             let indices = gl.create_buffer().expect("GL buffer");
             gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(indices));
             gl.buffer_data_size(glow::ELEMENT_ARRAY_BUFFER, (ROOM * 2) as i32, glow::DYNAMIC_DRAW);
@@ -341,10 +416,9 @@ impl Land {
             let at = |n: &str| gl.get_uniform_location(prog.prog, n);
             Land {
                 world: at("world"),
-                pass: at("pass"),
                 prog,
                 world_is: [f32::NAN; 32],
-                pass_is: [f32::NAN; 16],
+                world_next: [0.0; 32],
                 light,
                 light_is: Vec::new(),
                 vao,
@@ -352,23 +426,86 @@ impl Land {
                 indices,
                 slots: HashMap::new(),
                 used: 0,
+                rows,
+                row_at: 0,
+                pipe: None,
+                waiting: Vec::new(),
+                places: Vec::new(),
+                counts: Vec::new(),
+                starts: Vec::new(),
             }
         }
     }
 
-    fn draw(&mut self, o: &mut d3d::Own, pass: Pass) {
+    /// Queue a pass of the block being drawn: it joins the waiting ones when their state is its.
+    /// `state`: the device's, with the block's texture; `test`: its alpha test.
+    pub(super) fn queue(&mut self, r: &mut Render, gl: &glow::Context, pipe: Pipe, state: &Pipe, test: (u32, u32), pass: Pass) {
         let mut b = BLOCK.get();
         if !b.ready {
-            self.load(o.gl, &mut b);
+            self.load(r, gl, &mut b);
             BLOCK.set(b);
         }
         if b.count == 0 {
             return;
         }
+        let world = Land::world();
+        if self.pipe != Some(pipe) || self.world_next != world || self.waiting.len() == ROWS {
+            self.flush(r, gl);
+        }
+        let slot = r.slot(gl, state).unwrap_or_else(|| {
+            self.flush(r, gl);
+            r.slot(gl, state).expect("no draw waits")
+        });
+        (self.pipe, self.world_next) = (Some(pipe), world);
+        let mut row = [0.0; 4 * ROW];
+        row[..16].copy_from_slice(&Land::pass_of(b.at, pass));
+        row[16..19].copy_from_slice(&[b.slot as f32, slot as f32, (test.0 << 8 | test.1) as f32]);
+        self.waiting.push(row);
+        self.places.push(b.slot);
+        self.counts.push(b.count as i32);
+        self.starts.push(2 * b.first);
+    }
+
+    /// Draw the waiting passes.
+    pub(super) fn flush(&mut self, r: &mut Render, gl: &glow::Context) {
+        let Some(pipe) = self.pipe.take() else { return };
+        let n = self.waiting.len();
+        // the triangles are in the order that faces the viewer, clockwise: the game leaves the
+        // others out itself
+        r.apply(gl, self.prog.prog, &self.prog.u, &pipe);
+        unsafe {
+            if self.world_is != self.world_next {
+                gl.uniform_4_f32_slice(self.world.as_ref(), &self.world_next);
+                self.world_is = self.world_next;
+            }
+            gl.bind_buffer(glow::TEXTURE_BUFFER, Some(self.rows));
+            if self.row_at + n > ROWS {
+                // full: new storage (the driver keeps the old one while the GPU still reads it)
+                gl.buffer_data_size(glow::TEXTURE_BUFFER, (ROWS * ROW * 16) as i32, glow::DYNAMIC_DRAW);
+                self.row_at = 0;
+            }
+            let rows = self.waiting.as_flattened();
+            let bytes = std::slice::from_raw_parts(rows.as_ptr() as *const u8, size_of_val(rows));
+            gl.buffer_sub_data_u8_slice(glow::TEXTURE_BUFFER, (self.row_at * ROW * 16) as i32, bytes);
+            let bases: Vec<i32> = (0..n).map(|k| ((self.row_at + k) * CELLS) as i32).collect();
+            gl.bind_vertex_array(Some(self.vao));
+            super::gl::multi_draw(gl, &self.counts, &self.starts, &bases);
+            gl.bind_vertex_array(None);
+        }
+        self.row_at += n;
+        self.waiting.clear();
+        self.places.clear();
+        self.counts.clear();
+        self.starts.clear();
+        r.free_slots();
+        super::sample::BATCHES.fetch_add(1, Relaxed);
+    }
+
+    /// What is the same for (nearly) all blocks of a picture.
+    fn world() -> [f32; 32] {
         let m = mem();
         let f = |a: u32| f32::from_bits(m.rd32(a));
         let i = |a: u32| m.rd32(a) as i32;
-        let of = |k: u32| f(b.at + k);
 
         // the camera's matrix by rows; half the screen, near plane, height of a step; distance of
         // two corners, haze from, to and over; its colour and strength; what 0x82f810 adds to the
@@ -391,9 +528,20 @@ impl Land {
         }
         let haze = m.rd32(at(0xe9_b6d8));
         w[28..32].copy_from_slice(&[(haze >> 16 & 255) as f32, (haze >> 8 & 255) as f32, (haze & 255) as f32, strength as f32]);
+        w
+    }
+
+    /// A pass of the block at `block`: its place, whether the sea has no light, its haze; its
+    /// texture's coordinates (each per column, per row, at the first corner) with how it fades and
+    /// to where; the distance it fades by, and how fast.
+    fn pass_of(block: u32, pass: Pass) -> [f32; 16] {
+        let m = mem();
+        let f = |a: u32| f32::from_bits(m.rd32(a));
+        let i = |a: u32| m.rd32(a) as i32;
+        let of = |k: u32| f(block + k);
 
         // the texture's coordinates and the distance the pass fades by
-        let kind = i(b.at + 0x938);
+        let kind = i(block + 0x938);
         let (step, detail, shift) = (f(at(0x8a_b3d8)), f(at(0x9a_3c18)), f(at(0x9a_3c14)));
         let (du, dv) = (of(0x9c4), of(0x9c8));
         let (col, row) = (Flat([step, 0.0, 0.0]), Flat([0.0, step, 0.0]));
@@ -428,46 +576,22 @@ impl Land {
         };
         let ([a0, a1, a2], [b0, b1, b2], [d0, d1, d2]) = (uv.0.0, uv.1.0, d.0);
         // the last pass makes its corners anew: no haze, nothing transparent
-        let (sea, haze) = if pass == Pass::Over { (0, 0) } else { (i(b.at + 0x928), i(b.at + 0x940)) };
-        let p = [
+        let (sea, haze) = if pass == Pass::Over { (0, 0) } else { (i(block + 0x928), i(block + 0x940)) };
+        let p: [[f32; 4]; 4] = [
             [of(0x90c), of(0x910), (sea != 0) as i32 as f32, haze as f32],
             [a0, a1, a2, mode],
             [b0, b1, b2, end],
             [d0, d1, d2, slope],
         ];
-
-        // the triangles are in the order that faces the viewer, clockwise: the game leaves the
-        // others out itself
-        o.apply_culled(&self.prog);
-        let gl = o.gl;
-        unsafe {
-            if self.world_is != w {
-                gl.uniform_4_f32_slice(self.world.as_ref(), &w);
-                self.world_is = w;
-            }
-            if self.pass_is != *p.as_flattened() {
-                gl.uniform_4_f32_slice(self.pass.as_ref(), p.as_flattened());
-                self.pass_is.copy_from_slice(p.as_flattened());
-            }
-            gl.bind_vertex_array(Some(self.vao));
-            gl.draw_elements_base_vertex(
-                glow::TRIANGLES,
-                b.count as i32,
-                glow::UNSIGNED_SHORT,
-                (b.first * 2) as i32,
-                (b.slot * CELLS) as i32,
-            );
-            gl.bind_vertex_array(None);
-        }
-        super::sample::DRAWS.fetch_add(1, Relaxed);
-        super::sample::BATCHES.fetch_add(1, Relaxed);
+        p.as_flattened().try_into().unwrap()
     }
 
     /// Bring the block's cells, its triangles and the light into the buffers where they changed.
-    fn load(&mut self, gl: &glow::Context, b: &mut Block) {
+    fn load(&mut self, r: &mut Render, gl: &glow::Context, b: &mut Block) {
         let m = mem();
         let light = m.slice(at(0xed_d90c), 1024);
         if self.light_is != light {
+            self.flush(r, gl);
             unsafe {
                 gl.bind_buffer(glow::UNIFORM_BUFFER, Some(self.light));
                 gl.buffer_sub_data_u8_slice(glow::UNIFORM_BUFFER, 0, light);
@@ -476,8 +600,13 @@ impl Land {
         }
         let cells: &[u8] = m.slice(b.at, CELL_BYTES);
         if self.slots.len() == SLOTS && !self.slots.contains_key(&b.at) {
+            self.flush(r, gl);
             self.slots.clear();
             self.used = 0;
+        }
+        // waiting passes of this block need its cells as they were
+        if self.slots.get(&b.at).is_some_and(|s| self.places.contains(&s.n) && s.cells[..] != *cells) {
+            self.flush(r, gl);
         }
         let n = self.slots.len();
         let mut new = false;
@@ -491,8 +620,8 @@ impl Land {
             }
             s.cells.copy_from_slice(cells);
             unsafe {
-                gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.cells));
-                gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, (s.n * CELL_BYTES) as i32, cells);
+                gl.bind_buffer(glow::TEXTURE_BUFFER, Some(self.cells));
+                gl.buffer_sub_data_u8_slice(glow::TEXTURE_BUFFER, (s.n * CELL_BYTES) as i32, cells);
             }
         }
         b.slot = s.n;
@@ -512,6 +641,7 @@ impl Land {
         };
         let list = triangles(&s.cells[..], lod, [trim[1], trim[2], trim[3], trim[4]], holes, mirror, &seam);
         if self.used + list.len() > ROOM {
+            self.flush(r, gl);
             // full: every block's triangles are made again when it is drawn
             self.used = 0;
             self.slots.values_mut().for_each(|s| s.lists.clear());

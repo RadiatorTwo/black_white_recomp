@@ -89,6 +89,25 @@ pub fn compile(gl: &glow::Context, vs: &str, fs: &str) -> glow::Program {
     }
 }
 
+/// glMultiDrawElementsBaseVertex (OpenGL 3.2; glow does not have it), 0: not found.
+static MULTI_DRAW: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+/// Draw several lists of triangles as one: of each its count of 16-bit indices, where they start in
+/// the buffer (bytes), and what is added to them.
+pub fn multi_draw(gl: &glow::Context, counts: &[i32], starts: &[usize], bases: &[i32]) {
+    type Draw = unsafe extern "system" fn(u32, *const i32, u32, *const usize, i32, *const i32);
+    let n = counts.len().min(starts.len()).min(bases.len());
+    match MULTI_DRAW.get() {
+        Some(&f) if f != 0 => unsafe {
+            let f: Draw = std::mem::transmute(f);
+            f(glow::TRIANGLES, counts.as_ptr(), glow::UNSIGNED_SHORT, starts.as_ptr(), n as i32, bases.as_ptr());
+        },
+        _ => (0..n).for_each(|k| unsafe {
+            gl.draw_elements_base_vertex(glow::TRIANGLES, counts[k], glow::UNSIGNED_SHORT, starts[k] as i32, bases[k]);
+        }),
+    }
+}
+
 /// A texture with nearest or linear filtering, clamped.
 pub fn texture(gl: &glow::Context, linear: bool) -> glow::Texture {
     TOUCHED.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -175,6 +194,7 @@ impl Gl {
         // no vsync until `frame_limit` asks for it (`VSYNC`)
         let _ = surface.set_swap_interval(&context, SwapInterval::DontWait);
         let gl = unsafe { glow::Context::from_loader_function_cstr(|s| display.get_proc_address(s)) };
+        let _ = MULTI_DRAW.set(display.get_proc_address(c"glMultiDrawElementsBaseVertex") as usize);
         let blit = compile(&gl, BLIT_VS, BLIT_FS);
         let vao = unsafe { gl.create_vertex_array() }.expect("GL vertex array");
         let frame = texture(&gl, false);

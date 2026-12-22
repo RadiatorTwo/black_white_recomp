@@ -125,13 +125,26 @@ may remain.
 
 ## Next
 
-0. Speed, step 3 (the goal: ~1000 fps on this machine, worst frames counted; recomp_kit
-   GUIDE 8a): the models' corners onto the GPU (0x84ba90, 0x852c40, 0x85ab10, 0x859530, 0x868c80,
-   0x850cc0, 0x850900, 0x856d40: together ~45% of the profile's listed work in the world, none over 14%);
-   `rt_lookup` (5-6%: indirect calls);
-   GL batches across texture changes (bindless textures or arrays: ~230 batches a picture); the
-   hitch of ~76,000 WriteFile calls in 2 s (a save in the world, 21% then); worst frame times with
-   the frame display; remove the unused front-end recording code (`RECORD_MENU`).
+0. Speed, state 2026-12-22: the models (0x856d40, 0x84ba90, 0x85ab10, 0x859530)
+   and the land are drawn by the GPU, and draws that differ only in texture, addressing or alpha
+   test are one GL draw (CLAUDE.md, "Speed"). Main thread a picture at 800x600, each program alone,
+   same saved game, before -> after the many textures, the land's multi-draw, 0x859530 and the
+   shadow's fix: main game (saved game 14) ~4.4 -> ~4.0 ms, GL draws ~165 -> ~90; Creature Isle
+   ~5.2 -> ~4.8 ms, ~278 -> ~110. Checked: pictures cpu/gpu by turns, picking up a tree, resolutions.
+   Fixed with it, in the program since the land is on the GPU (11eb843): a creature's shadow on the
+   land was drawn from corners of something else (a dark see-through band across the sky and the
+   water in Creature Isle): blocks with such a shadow are the game's own loops' again
+   (`land::shadowed`). They cost ~0.2-0.4 ms a picture there; a pass of our own for the shadow
+   (0x878350: its texture coordinates change evenly over the block) would save that.
+0b. Speed, next, by the call tree (`BW_SAMPLE=tree`), main game's village, us of ~3900 a picture:
+   the shadows ~480 (0x806f60: every object's outline is drawn in software into a 32x32 texture each
+   picture: 0x850900 corners and extent, 0x850cc0/0x87ff70/0x880050 filling; the game needs the
+   extent on the CPU, only the filling, ~230, could go to the GPU); water and coast 0x877210 ~100
+   (Creature Isle ~245); 0x840530 ~115; environment map 0x852c40 ~160 with its callers; the names
+   over villagers ~190 (sprintf each picture, 0x51b510); `rt_lookup` ~100 (Creature Isle ~190).
+   Then: the hitch of ~76,000 WriteFile calls in 2 s (a save in the world); worst frame times.
+   Unused since the land has its own queue: `own_draw`, `own_program`, `ONE_TEXTURE` in `d3d.rs`;
+   also the front-end recording (`RECORD_MENU`).
 1. Keep playing further into the game (later lands, saving and loading, miracles, the
    creature's learning) and fix what breaks.
 2. Check in the world that sounds sit right in 3D (`dsound.rs`: rolloff and left/right only,

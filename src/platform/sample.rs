@@ -3,6 +3,8 @@
 //! counts the recompiled guest function there, or the import being run, or the host helper (else
 //! the module it is in and the first of our functions found on its stack: a driver, ntdll waiting);
 //! the top of the list is logged every 2 s.
+//! `BW_SAMPLE=tree` adds the tree of the guest functions' calls, each with all it calls: which
+//! part of the game the time goes to.
 
 use super::log;
 use std::collections::HashMap;
@@ -62,6 +64,8 @@ pub fn start() {
         let mut counts: HashMap<String, u32> = HashMap::new();
         let mut insns: HashMap<u32, u32> = HashMap::new();
         let mut t = std::time::Instant::now();
+        let mut tree = Tree::default();
+        let mut stack_copy: Vec<usize> = Vec::with_capacity(1 << 16);
         let mut total = 0u32;
         let mut failed = 0u32;
         loop {
@@ -72,6 +76,7 @@ pub fn start() {
             let mut ctx = Aligned(unsafe { std::mem::zeroed() });
             let ctx = &mut ctx.0;
             ctx.ContextFlags = 0x0010_0001; // CONTEXT_CONTROL (AMD64)
+            stack_copy.clear();
             let rip = unsafe {
                 if SuspendThread(h as _) == u32::MAX {
                     log!("sample: SuspendThread failed ({}), no samples", std::io::Error::last_os_error());
@@ -79,6 +84,12 @@ pub fn start() {
                 }
                 let ok = GetThreadContext(h as _, ctx);
                 let imp = IN_IMPORT.load(Ordering::Relaxed);
+                if ok != 0 && by_tree() && (stack_lo..stack_hi).contains(&(ctx.Rsp as usize)) {
+                    // within the room reserved: the stopped thread may hold the heap's lock
+                    let n = ((stack_hi - ctx.Rsp as usize) / 8).min(stack_copy.capacity());
+                    std::ptr::copy_nonoverlapping(ctx.Rsp as *const usize, stack_copy.as_mut_ptr(), n);
+                    stack_copy.set_len(n);
+                }
                 ResumeThread(h as _);
                 if ok == 0 {
                     failed += 1;
@@ -90,6 +101,12 @@ pub fn start() {
                 (ctx.Rip as usize, imp)
             };
             let stack = ctx.Rsp as usize;
+            if by_tree() {
+                let guest = |a: usize| (lo..hi).contains(&a).then(|| fns[fns.partition_point(|f| f.0 <= a).saturating_sub(1)].1);
+                let mut path = frames(&stack_copy, stack, &guest);
+                path.extend(guest(rip.0));
+                tree.add(&path);
+            }
             let deep = deep();
             let key = if rip.1 != 0 && deep {
                 // BW_SAMPLE=deep: where in the import (our function, or a module and ours under it)
@@ -123,11 +140,12 @@ pub fn start() {
                 let flips = FLIPS.swap(0, Ordering::Relaxed);
                 let per = |n: usize| n as f64 / flips.max(1) as f64;
                 log!(
-                    "sample: {total} samples, {:.1} pictures a second, {:.0} draws and {:.0} batches a picture, {}",
+                    "sample: {total} samples, {:.1} pictures a second, {:.0} draws and {:.0} batches a picture, {}, {}",
                     flips as f64 / secs,
                     per(DRAWS.swap(0, Ordering::Relaxed)),
                     per(BATCHES.swap(0, Ordering::Relaxed)),
-                    super::land::report()
+                    super::land::report(),
+                    super::models::report()
                 );
                 {
                     let held = std::mem::take(&mut *super::HELD_TIME.lock().unwrap());
@@ -150,11 +168,71 @@ pub fn start() {
                 for (k, n) in v.iter().take(if deep { 120 } else { 25 }) {
                     log!("sample: {:5.1}% {k}", 100.0 * *n as f64 / total as f64);
                 }
+                if by_tree() {
+                    std::mem::take(&mut tree).log(0, total);
+                }
                 total = 0;
                 t = std::time::Instant::now();
             }
         }
     });
+}
+
+/// The guest functions that wait for a callee, the outermost first. Compiled functions keep their
+/// caller's rbp beside their return address: the chain of these is followed from the innermost
+/// one found on the stack (`words`, from `at` on), so old values left on it do not count.
+fn frames(words: &[usize], at: usize, guest: &dyn Fn(usize) -> Option<u32>) -> Vec<u32> {
+    let end = at + 8 * words.len();
+    let mut best = Vec::new();
+    for k in 0..words.len().saturating_sub(1).min(4096) {
+        let mut path = Vec::new();
+        let mut k = k;
+        while k + 1 < words.len()
+            && let Some(g) = guest(words[k + 1])
+        {
+            path.push(g);
+            let next = words[k];
+            if next <= at + 8 * k || next >= end || next % 8 != 0 {
+                break;
+            }
+            k = (next - at) / 8;
+        }
+        if path.len() > best.len() {
+            best = path;
+        }
+        // a chain of this length is no accident
+        if best.len() > 3 {
+            break;
+        }
+    }
+    best.reverse();
+    best
+}
+
+/// Samples by the calls that led there: how many, and the callees'.
+#[derive(Default)]
+struct Tree {
+    n: u32,
+    calls: std::collections::BTreeMap<u32, Tree>,
+}
+
+impl Tree {
+    fn add(&mut self, path: &[u32]) {
+        self.n += 1;
+        if let Some((first, rest)) = path.split_first() {
+            self.calls.entry(*first).or_default().add(rest);
+        }
+    }
+
+    /// Log all with at least a hundredth of the samples.
+    fn log(&self, depth: usize, total: u32) {
+        let mut v: Vec<_> = self.calls.iter().filter(|c| c.1.n * 100 >= total).collect();
+        v.sort_by_key(|c| std::cmp::Reverse(c.1.n));
+        for (g, t) in v {
+            log!("sample: tree {:5.1}% {:depth$}{}", 100.0 * t.n as f64 / total as f64, "", crate::image::named(*g));
+            t.log(depth + 1, total);
+        }
+    }
 }
 
 /// Where host code outside the known helpers is: its module (a driver, ntdll waiting, ...) and
@@ -193,7 +271,10 @@ fn outside(rip: usize, rsp: usize) -> String {
         }
     }
     let inside = if (rsp..top).is_empty() { " (stack pointer outside the thread's stack)" } else { "" };
-    format!("[{} {}]{inside} <- {}", module(rip), symbol(rip), ours.join(" <- "))
+    // a module without names (a graphics driver) is one entry, not one for each address
+    let name = symbol(rip);
+    let name = if name.starts_with("0x") { "" } else { &name };
+    format!("[{} {name}]{inside} <- {}", module(rip), ours.join(" <- "))
 }
 
 /// Is the profiler on (`BW_SAMPLE`)?
@@ -212,6 +293,12 @@ fn deep() -> bool {
 fn by_insn() -> bool {
     static INSN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *INSN.get_or_init(|| std::env::var("BW_SAMPLE").is_ok_and(|v| v.contains("insn")))
+}
+
+/// The tree of calls too (`BW_SAMPLE=tree`, also with others: `deep,tree`)?
+fn by_tree() -> bool {
+    static INSN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *INSN.get_or_init(|| std::env::var("BW_SAMPLE").is_ok_and(|v| v.contains("tree")))
 }
 
 /// Where our own program lies in memory.

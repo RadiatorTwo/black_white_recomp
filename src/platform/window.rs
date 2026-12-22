@@ -227,6 +227,8 @@ fn parse_script(text: &str) -> VecDeque<(u64, Input)> {
             // the game's screen set up again at this size (as the menu's resolution does)
             ev.push((t, Input::Poke(0, (w as u32) << 16 | h as u32)));
         } else if let Some((b, xy)) = what.split_once('@') {
+            // `*<ms>`: how long the button stays down
+            let (xy, hold) = xy.split_once('*').map_or((xy, 100), |(p, h)| (p, h.parse().unwrap_or(100)));
             let Some((x, y)) = at(xy) else { continue };
             ev.push((t, Input::Move(x, y)));
             let b = match b {
@@ -235,7 +237,7 @@ fn parse_script(text: &str) -> VecDeque<(u64, Input)> {
                 _ => continue,
             };
             ev.push((t + 30, Input::Button(b, true)));
-            ev.push((t + 130, Input::Button(b, false)));
+            ev.push((t + 30 + hold, Input::Button(b, false)));
         } else if what == "close" {
             ev.push((t, Input::Close));
         } else if what == "blur" || what == "focus" {

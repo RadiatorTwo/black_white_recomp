@@ -369,7 +369,8 @@ screen) in tests. `Gl::hold` shows a copy of Direct3D's picture
 
 Speed (2026-12-21; the world at 800x600, VSync off, Max FPS unlimited: ~69 -> ~136 fps):
 - Measure with `BW_SAMPLE=1` (or `deep`: imports and our code by our function from the PDB,
-  ntdll by export name; `insn`: the hottest guest instructions; `deep,insn` both): every 2 s
+  ntdll by export name; `insn`: the hottest guest instructions; `tree`: the guest functions' calls
+  as a tree, each with all it calls, to see which part of the game costs; `deep,tree` both): every 2 s
   pictures a second, Direct3D draws and GL batches a picture, the turn's time per guest
   thread (by start address), the top 25. The CONTEXT for GetThreadContext must be 16-byte
   aligned (it never sampled before: error 998). The world's rate depends much on what the
@@ -399,10 +400,23 @@ Speed (2026-12-21; the world at 800x600, VSync off, Max FPS unlimited: ~69 -> ~1
   code still sets materials and states. Its DrawIndexedPrimitive calls then come with 0 vertices
   and are told apart by return address (6 passes: `Pass`). Cells in one GL buffer (compared each
   picture, uploaded when changed), triangle lists kept per block, detail level, edges and mirror.
+  A block with a creature's shadow on it stays the game's (`shadowed`): 0x878350 draws the shadow
+  right after it with the corners the game's loops left (0xe437e0, flags 0xe3b5e0). Whatever is
+  led past its loops: look for code that reads their results afterwards.
   `BW_LAND=cpu`: the game's own loops; `BW_LAND=alt` with `BW_SAMPLE`: by turns every 2 s in one
   run (the way to compare speed and, with `BW_SHOT=..{t}.png`, pictures). Same scene: village
   ~130 -> ~175 fps, coast ~173 -> ~268; same pictures but for the outermost border (there the
   game's clipping rounds).
+- The models on the GPU (`platform/models.rs`, both games): the functions 0x856d40, 0x84ba90,
+  0x85ab10 and 0x859530 (corners with offsets: houses on uneven land) are led past their loops;
+  corners and each mesh's data (matrix, light, texture slot, alpha) are fetched by the shader.
+  Left on the CPU: 0x852c40, fading objects, meshes near the hand (0x8589b0 reads the corners).
+  `BW_MODELS=cpu|alt` as `BW_LAND`.
+- One GL draw for many textures (`d3d.rs` `Render::slot`, `many_program`, `Pipe::merged`): 12
+  texture units with sampler objects, the slot and the alpha test are each triangle's own; states
+  that do nothing (blend factors without blending) do not part draws. Device draws, models and
+  land each have a queue, only one of them waits. The land's blocks are one
+  glMultiDrawElementsBaseVertex, the base telling the shader the block's row of data.
 - Something outside may limit the pictures (RivaTuner's RTSSHooks64.dll on this machine: 120 a
   second, the wait shows in Flip): compare by the report's "ms of the game's main thread a
   picture", which leaves the waits in Flip out.
@@ -411,7 +425,9 @@ Speed (2026-12-21; the world at 800x600, VSync off, Max FPS unlimited: ~69 -> ~1
   world at 0x68b1bb). To find such a fault: `BW_FLAGS_ALL=1`, `BW_NO_INLINE=1` (delete
   `compiled.bin` each time); a crash with BW_SAMPLE set names the instruction.
 - Closing the game saves the profile's automatic saved game (slot 20), camera included: test
-  runs belong in a copy of the game folder.
+  runs belong in a copy of the game folder, put back before each run; for Creature Isle also
+  `CreatureIsle/Profiles` and `CreatureIsle/Scripts/CreatureMind` (else the scenes drift apart and
+  A/B numbers are wrong). `BW_INPUT`: `rclick@x,y*<ms>` holds the button (picking things up).
 
 Tools: `examples/dis.rs <folder> <addr|all>` (an address inside a function shows that
 function), `examples/linear.rs <folder> <addr> [bytes]` (straight-line disassembly),
