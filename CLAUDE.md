@@ -400,9 +400,13 @@ Speed (2026-12-21; the world at 800x600, VSync off, Max FPS unlimited: ~69 -> ~1
   code still sets materials and states. Its DrawIndexedPrimitive calls then come with 0 vertices
   and are told apart by return address (6 passes: `Pass`). Cells in one GL buffer (compared each
   picture, uploaded when changed), triangle lists kept per block, detail level, edges and mirror.
-  A block with a creature's shadow on it stays the game's (`shadowed`): 0x878350 draws the shadow
-  right after it with the corners the game's loops left (0xe437e0, flags 0xe3b5e0). Whatever is
-  led past its loops: look for code that reads their results afterwards.
+  A creature's or the hand's shadow on a block is a pass of our own (`Pass::Shadow`, hook `shade`):
+  0x878350 draws it right after the block with the corners the game's loops left (0xe437e0, flags
+  0xe3b5e0), which are not there. Whatever is led past its loops: look for code that reads their
+  results afterwards. A pass over the land must have exactly the land's depths: turning
+  GL_CLIP_DISTANCE0 on for it changed them (the shadow flickered in many pictures, not in all:
+  look at dense pictures, `BW_SHOT_MS=150`); gl_CullDistance needs no switch and drops whole
+  triangles, as the game does.
   `BW_LAND=cpu`: the game's own loops; `BW_LAND=alt` with `BW_SAMPLE`: by turns every 2 s in one
   run (the way to compare speed and, with `BW_SHOT=..{t}.png`, pictures). Same scene: village
   ~130 -> ~175 fps, coast ~173 -> ~268; same pictures but for the outermost border (there the
@@ -412,6 +416,15 @@ Speed (2026-12-21; the world at 800x600, VSync off, Max FPS unlimited: ~69 -> ~1
   corners and each mesh's data (matrix, light, texture slot, alpha) are fetched by the shader.
   Left on the CPU: 0x852c40, fading objects, meshes near the hand (0x8589b0 reads the corners).
   `BW_MODELS=cpu|alt` as `BW_LAND`.
+- The shadows on the GPU (2026-12-22, `platform/shadows.rs`, both games): only the creatures and
+  the hand have such a shadow (0x806f60, one or two 32x32 textures a picture). The corners and
+  their extent stay the game's (0x850900, it places the shadow by them); filling the 128x64 mask
+  (0x87fad0) and making the texels from it (0x880fc0) are GL's. The pixels only get a mark in the
+  first row, which the game never writes: it goes with them through the game's copies, and
+  `Render::texture` draws where it finds it. Compared texel by texel with the game's: 0.4%
+  differ, by 2 of 15 at most. Objects that draw themselves into the picture stay the game's.
+  `BW_SHADOWS=cpu|alt` as `BW_LAND`. In tests C goes to the creature (once: twice comes back),
+  `wheel@5` close to the ground shows the hand's.
 - One GL draw for many textures (`d3d.rs` `Render::slot`, `many_program`, `Pipe::merged`): 12
   texture units with sampler objects, the slot and the alpha test are each triangle's own; states
   that do nothing (blend factors without blending) do not part draws. Device draws, models and

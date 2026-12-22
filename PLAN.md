@@ -145,15 +145,16 @@ may remain.
    ~5.2 -> ~4.8 ms, ~278 -> ~110. Checked: pictures cpu/gpu by turns, picking up a tree, resolutions.
    Fixed with it, in the program since the land is on the GPU (11eb843): a creature's shadow on the
    land was drawn from corners of something else (a dark see-through band across the sky and the
-   water in Creature Isle): blocks with such a shadow are the game's own loops' again
-   (`land::shadowed`). They cost ~0.2-0.4 ms a picture there; a pass of our own for the shadow
-   (0x878350: its texture coordinates change evenly over the block) would save that.
+   water in Creature Isle).
+   Then the shadows (`shadows.rs`, `land::shade`; creatures and hand): their outlines are filled by
+   GL, and they lie on the land as a pass of our own, no block is the game's loops' any more. With
+   the creature in view, both programs at once, three runs each by turns: main game ~3.5 -> ~3.2 ms,
+   Creature Isle ~6.0 -> ~5.7 ms (the runs differ by up to 10%; in the call tree the main game's
+   filling, ~5%, and 0x878350, ~3%, are gone).
 0b. Speed, next, by the call tree (`BW_SAMPLE=tree`), main game's village, us of ~3900 a picture:
-   the shadows ~480 (0x806f60: every object's outline is drawn in software into a 32x32 texture each
-   picture: 0x850900 corners and extent, 0x850cc0/0x87ff70/0x880050 filling; the game needs the
-   extent on the CPU, only the filling, ~230, could go to the GPU); water and coast 0x877210 ~100
-   (Creature Isle ~245); 0x840530 ~115; environment map 0x852c40 ~160 with its callers; the names
-   over villagers ~190 (sprintf each picture, 0x51b510); `rt_lookup` ~100 (Creature Isle ~190).
+   the names over villagers ~190 (sprintf each picture, 0x51b510); water and coast 0x877210 ~100
+   (Creature Isle ~245); 0x840530 ~115; environment map 0x852c40 ~160 with its callers;
+   the shadows' corners 0x850900 ~60; `rt_lookup` ~100 (Creature Isle ~190).
    Worst frame times: what is left is spread out (15-20 ms at 800x600: the game's own turn five
    times a second, zooming out with its new textures and detail levels); the rest of a save,
    ~140 ms, is the game's own code byte by byte.

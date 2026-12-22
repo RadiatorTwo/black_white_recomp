@@ -14,7 +14,7 @@ use super::d3d::{self, OwnProgram, Pipe, Render};
 use super::mem;
 use crate::game::Title;
 use crate::image::Image;
-use crate::rt::{Cpu, EAX, EDI, ESP};
+use crate::rt::{Cpu, EAX, EDI, EDX, ESI, ESP};
 use glow::HasContext;
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -24,6 +24,9 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 /// The guest function `block` stands for (a lone `ret`, put there by `patch`).
 pub const HOOK: u32 = 0x7a_1860;
 pub const HOOK_ISLE: u32 = place(HOOK, Title::CreatureIsle);
+/// The same for `shade`.
+pub const SHADE: u32 = 0x7a_1940;
+pub const SHADE_ISLE: u32 = place(SHADE, Title::CreatureIsle);
 
 /// Where the running program has what lies at `a` in the main game. The addresses here are the
 /// main game's; the add-on has the same code and tables, moved by as much within each of these
@@ -81,13 +84,16 @@ pub fn patch(img: &mut Image, title: Title) -> bool {
     fld.extend(at(0x8a_a398).to_le_bytes());
     let mut count = vec![0xa1];
     count.extend(at(INDEX_COUNT).to_le_bytes());
-    let known: [(u32, &[u8]); 4] = [
+    let known: [(u32, &[u8]); 6] = [
         // je past the call of the SSE version
         (0x87_4ab5, &[0x74, 0x0c, 0xe8]),
         (0x87_4ac3, &[0x8b, 0x8a, 0x30, 0x09, 0x00, 0x00]),
         (0x87_5349, &count),
         // fld [0x8aa398] in the last pass's function
         (0x87_90f3, &fld),
+        // a creature's shadow on the block: before its loops, and after them
+        (0x87_8432, &[0x8b, 0x82, 0x1c, 0x09, 0x00, 0x00]),
+        (0x87_860f, &count),
     ];
     if known.iter().any(|(a, b)| img.read(at(*a), b.len()).as_deref() != Some(b)) {
         return false;
@@ -111,6 +117,22 @@ pub fn patch(img: &mut Image, title: Title) -> bool {
     code.extend(rel(last + 28, 0x87_90f9));
     img.write(at(last), &code);
     img.write(at(HOOK), &[0xc3]);
+    // the shadow in esi, the block in edx, the height it lies at in st(0)
+    let shade = 0x7a_1948u32;
+    let mut code = vec![0xd9, 0x15]; // fst [INDICES]
+    code.extend(at(INDICES).to_le_bytes());
+    code.push(0xe8); // call SHADE
+    code.extend(rel(shade + 7, SHADE));
+    code.extend([0x85, 0xc0, 0x74, 7, 0xdd, 0xd8, 0xe9]); // test eax, eax; je; fstp st(0); jmp
+    code.extend(rel(shade + 18, 0x87_860f)); // past its loops
+    code.extend([0x8b, 0x82, 0x1c, 0x09, 0x00, 0x00, 0xe9]); // the instruction replaced; jmp
+    code.extend(rel(shade + 29, 0x87_8438));
+    img.write(at(shade), &code);
+    img.write(at(SHADE), &[0xc3]);
+    let mut jump = vec![0xe9];
+    jump.extend(rel(0x87_8433, shade));
+    jump.push(0x90);
+    img.write(at(0x87_8432), &jump);
     let mut jump = vec![0x90, 0x90, 0xe9];
     jump.extend(rel(0x87_4ab8, first));
     img.write(at(0x87_4ab5), &jump);
@@ -140,8 +162,12 @@ pub fn report() -> &'static str {
 }
 
 thread_local! {
-    static BLOCK: Cell<Block> = const { Cell::new(Block { at: 0, ready: false, slot: 0, first: 0, count: 0 }) };
+    static BLOCK: Cell<Block> = const { Cell::new(NO_BLOCK) };
+    /// The shadow `shade` took, and the height it lies at.
+    static SHADOW: Cell<(u32, f32)> = const { Cell::new((0, 0.0)) };
 }
+
+const NO_BLOCK: Block = Block { at: 0, ready: false, slot: 0, first: 0, count: 0 };
 
 /// The block being drawn: its address, and once `ready` its cells' place in the buffer and its
 /// triangles'.
@@ -154,36 +180,12 @@ struct Block {
     count: usize,
 }
 
-/// Does a creature's shadow lie on the block? The game draws it right after the block (0x878350)
-/// with the corners its own loops left behind: such a block stays theirs. The tests are those of
-/// 0x7ff6bf: the shadow is in use, and its rectangle on the land meets the block's.
-fn shadowed(block: u32) -> bool {
-    let m = mem();
-    let f = |a: u32| f32::from_bits(m.rd32(a));
-    // the picture in the water has no such shadows
-    if m.rd32(at(0xfa_92dc)) != 0 {
-        return false;
-    }
-    let size = f(at(0x8d_151c));
-    let from = |k: u32| m.rd32(block + k) as i32;
-    let (x, z) = (from(0x914), from(0x918));
-    let meets = |n: i32, low: f32, high: f32| n as f32 * size <= high && (n + 1) as f32 * size >= low;
-    let mut s = m.rd32(at(0xfa_a7e0));
-    while s != 0 {
-        let used = m.rd32(s + 8) != 0 && m.rd32(s + 0x10) != 0;
-        if used && meets(x, f(s + 0x2c), f(s + 0x34)) && meets(z, f(s + 0x30), f(s + 0x38)) {
-            return true;
-        }
-        s = m.rd32(s + 4);
-    }
-    false
-}
-
 /// A block of land (edi) is to be drawn: eax 1 if we do it. For the game there are no corners
 /// and one triangle, whose corner is not transparent (else it leaves out the coast's pass).
 pub fn block(c: &mut Cpu) {
     c.r[ESP] += 4;
-    if choice() == "cpu" || !ON.load(Relaxed) || shadowed(c.r[EDI]) {
+    if choice() == "cpu" || !ON.load(Relaxed) {
+        BLOCK.set(NO_BLOCK);
         c.r[EAX] = 0;
         return;
     }
@@ -195,6 +197,20 @@ pub fn block(c: &mut Cpu) {
     m.wr32(at(VERTS) + 0x10, 0xff00_0000);
     BLOCK.set(Block { at: c.r[EDI], ready: false, slot: 0, first: 0, count: 0 });
     c.r[EAX] = 1;
+}
+
+/// A creature's shadow (esi) is to be drawn on the block (edx) just drawn (0x878350, which draws the
+/// block's triangles once more with the shadow's texture): eax 1 if we do it. Its own loops need the
+/// corners the block's left behind, and we left none.
+pub fn shade(c: &mut Cpu) {
+    c.r[ESP] += 4;
+    c.r[EAX] = (BLOCK.get().at == c.r[EDX]) as u32;
+    if c.r[EAX] != 0 {
+        let m = mem();
+        SHADOW.set((c.r[ESI], f32::from_bits(m.rd32(at(INDICES)))));
+        m.wr32(at(INDEX_COUNT), 3);
+        m.wr16(at(VERT_COUNT), 0);
+    }
 }
 
 /// A DrawIndexedPrimitive call of the device (`n` vertices at `verts`): true if it is one of a
@@ -212,6 +228,7 @@ pub fn draw(verts: u32, n: u32, idx: u32, from: u32) -> bool {
         0x87_5810 => Pass::Fading,
         0x87_5b9d => Pass::Coast,
         0x87_92cb => Pass::Over,
+        0x87_86c0 => Pass::Shadow,
         _ => return false,
     };
     d3d::draw_land(pass);
@@ -231,6 +248,8 @@ pub enum Pass {
     Coast,
     /// after everything, with a matrix, without haze (0x8790f0)
     Over,
+    /// a creature's shadow (`shade`)
+    Shadow,
 }
 
 /// A value that changes evenly over the block: per column, per row, at the first corner.
@@ -250,6 +269,7 @@ impl Flat {
 }
 
 const VS: &str = r#"
+#extension GL_ARB_cull_distance : enable
 // the blocks' cells: blue, green, red, light; height, -, flags
 uniform usamplerBuffer cells;
 // five a pass of a block: see `pass` in Land::pass_of; then the block's place in `cells`, the
@@ -269,6 +289,9 @@ centroid out vec4 diffuse;
 centroid out vec4 specular;
 centroid out vec2 uv;
 centroid out float eye;
+#ifdef GL_ARB_cull_distance
+out float gl_CullDistance[1];
+#endif
 
 vec4 argb(uint v) {
     return vec4(v >> 16 & 255u, v >> 8 & 255u, v & 255u, v >> 24);
@@ -315,7 +338,17 @@ void main() {
         if (d >= end) dif = vec4(vec3(255.0), spe.a);
         else if (d > -end && spe.a != 0.0) dif = vec4(vec3(255.0), clamp(roundEven(255.0 - (end - d) * pass[3].w), 0.0, 255.0));
         else dif = vec4(0.0);
+    } else if (pass[1].w == 3.0) {
+        // a shadow: none on the sea
+        dif = vec4(cell.x > 1u ? 255.0 : 0.0);
+        spe = vec4(0.0);
     }
+#ifdef GL_ARB_cull_distance
+    // only behind what casts it: as in the game a triangle is left out if all its corners are
+    // before that. Not gl_ClipDistance: with it on, the depths are no longer exactly those of the
+    // land below, and the shadow flickers.
+    gl_CullDistance[0] = pass[1].w == 3.0 ? d - end : 1.0;
+#endif
 
     // on the screen x = (v.x / v.z + 1) * half the width, as the device's shader takes it from
     // there (its offsets included), times v.z
@@ -573,10 +606,19 @@ impl Land {
                 ((u.scale(k), v.scale(k)), away(u, v, at(0xe9_c530)), 2.0, f(at(0xe9_c554)), whole / f(at(0xe9_c550)))
             }
             Pass::Over => (by(col, row, 0x988), none, 0.0, 0.0, 0.0),
+            Pass::Shadow => {
+                let (s, height) = SHADOW.get();
+                let s = |k: u32| f(s + k);
+                // where the corners are on the land, and where the light throws them (0x878491)
+                let (x, z) = (Flat([0.0, f(at(0x8a_b414)), of(0x90c)]), Flat([f(at(0x8a_b414)), 0.0, of(0x910)]));
+                let far = (s(0x18) - s(0x448)) / (height - s(0x448));
+                let thrown = |p: Flat, light: u32, from: u32, to: u32| p.plus(-s(light)).scale(far).plus(s(light) - s(from)).scale(1.0 / (s(to) - s(from)));
+                ((thrown(x, 0x444, 0x1c, 0x20), thrown(z, 0x44c, 0x24, 0x28)), x.scale(s(0x450)).add(z.scale(s(0x458))), 3.0, s(0x440), 0.0)
+            }
         };
         let ([a0, a1, a2], [b0, b1, b2], [d0, d1, d2]) = (uv.0.0, uv.1.0, d.0);
         // the last pass makes its corners anew: no haze, nothing transparent
-        let (sea, haze) = if pass == Pass::Over { (0, 0) } else { (i(block + 0x928), i(block + 0x940)) };
+        let (sea, haze) = if matches!(pass, Pass::Over | Pass::Shadow) { (0, 0) } else { (i(block + 0x928), i(block + 0x940)) };
         let p: [[f32; 4]; 4] = [
             [of(0x90c), of(0x910), (sea != 0) as i32 as f32, haze as f32],
             [a0, a1, a2, mode],

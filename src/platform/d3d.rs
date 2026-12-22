@@ -1086,6 +1086,8 @@ pub(super) struct Render {
     models: Option<Box<super::models::Models>>,
     /// the same for the blocks of land: of the three only one has draws waiting
     land: Option<Box<super::land::Land>>,
+    /// draws the creatures' shadows into their textures
+    shadows: Option<super::shadows::Shadows>,
     /// `vbo` as a ring: its size in bytes and where the next batch goes. Each batch is written
     /// behind the last with glBufferSubData; only a full ring is given new storage (a new
     /// buffer every batch made the driver allocate ~200 times a picture)
@@ -1710,6 +1712,7 @@ impl Render {
                 batch_verts: Vec::with_capacity(1 << 14),
                 models: None,
                 land: None,
+                shadows: None,
                 vbo_size: 0,
                 vbo_at: 0,
                 rec: None,
@@ -1984,6 +1987,11 @@ impl Render {
         if self.textures.get(&surface).is_none_or(|t| t.stamp != info.stamp) {
             // waiting draws may use the texture's old pixels
             self.flush_batch(gl);
+            if (info.w, info.h, info.bpp) == (32, 32, 16)
+                && let Some(whose) = super::shadows::marked(info.pixels)
+            {
+                return Some(self.shadow(gl, surface, &info, whose));
+            }
         }
         let t = self.textures.entry(surface).or_insert_with(|| Tex { tex: super::gl::texture(gl, false), stamp: 0 });
         if t.stamp != info.stamp {
@@ -2007,6 +2015,35 @@ impl Render {
             dump(surface, &px, info.w, info.h);
         }
         Some(t.tex)
+    }
+
+    /// The GL texture of a surface that carries the mark of a shadow (`shadows.rs`): drawn by GL.
+    fn shadow(&mut self, gl: &glow::Context, surface: u32, info: &ddraw::Info, whose: u32) -> glow::Texture {
+        let touched = super::gl::TOUCHED.load(std::sync::atomic::Ordering::Relaxed);
+        let t = self.textures.entry(surface).or_insert_with(|| Tex { tex: super::gl::texture(gl, false), stamp: 0 });
+        if t.stamp == 0 {
+            super::gl::upload(gl, t.tex, &[0; 32 * 32], 32, 32);
+        }
+        t.stamp = info.stamp;
+        let tex = t.tex;
+        if let Some(rec) = &mut self.rec {
+            rec.broken = true;
+        }
+        let [flags, r, g, b, a] = info.fmt;
+        let a = if flags & 1 != 0 { a } else { 0 };
+        let rgba = |v: u16| [r, g, b, a].map(|mask| channel(v as u32, mask) as f32 / 255.0);
+        // the last row is never written either: what the texture was made with
+        let edge = mem().rd16(info.pixels + 31 * info.pitch);
+        self.shadows.get_or_insert_with(|| super::shadows::Shadows::new(gl)).draw(gl, tex, whose, edge, rgba);
+        unsafe { gl.generate_mipmap(glow::TEXTURE_2D) };
+        // of what GL has only this changed
+        super::gl::TOUCHED.store(touched || self.cache.program.is_none(), std::sync::atomic::Ordering::Relaxed);
+        self.bound = false;
+        self.applied = None;
+        let c = &mut self.cache;
+        (c.program, c.tex, c.scissor) = (None, None, None);
+        (c.blend, c.depth, c.cull, c.color_mask) = (Some(None), Some(None), Some(None), true);
+        tex
     }
 
     /// Queue a blit of `src`'s rectangle `sr` to the rectangle `dr` (`blit`): a textured quad
