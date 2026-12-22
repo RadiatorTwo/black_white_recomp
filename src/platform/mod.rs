@@ -688,7 +688,9 @@ fn report_fault(kind: &str, a: usize, pc: usize) {
         None => {
             // the recompiled function the code belongs to: the nearest start below it
             let func = rt::DISPATCH.get().and_then(|d| d.table.iter().filter(|e| e.1 <= pc).max_by_key(|e| e.1).map(|e| e.0));
-            format!("the function at {}", func.map_or("?".into(), crate::image::named))
+            // with BW_SAMPLE also the instruction
+            let insn = crate::jit::guest_at(pc).map_or(String::new(), |g| format!(" (instruction {g:#x})"));
+            format!("the function at {}{insn}", func.map_or("?".into(), crate::image::named))
         }
     };
     let thread = std::thread::current();
@@ -952,7 +954,7 @@ pub fn hooks(title: Title) -> &'static [(u32, rt::Hook)] {
         // main game's folder for files missing in the add-on's: hand-written (returns with
         // `jmp edx`, which the recompiled code cannot follow). `kernel32::in_main_game` does it.
         // In the EXE, LHaudiodllR and ScriptLibraryR.
-        Title::CreatureIsle => &[(0x8c_d0d0, just_return), (0x1011_f5b0, just_return), (0x1062_2220, just_return)],
+        Title::CreatureIsle => &[(land::HOOK_ISLE, land::block), (0x8c_d0d0, just_return), (0x1011_f5b0, just_return), (0x1062_2220, just_return)],
     }
 }
 

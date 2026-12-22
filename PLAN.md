@@ -2,9 +2,16 @@
 
 ## Done
 
+- 2026-12-22: The landscape on the GPU in Creature Isle too (`land::place`: the add-on's
+  addresses): the main thread's work a picture 10.0 -> 4.7 ms at the temple, 68 -> 140 fps seen
+  from high above; same pictures. Fixed: Creature Isle crashed on entering the world since the new
+  recompiler core (5e20cfa): the flag analysis took `repe cmps`/`repne scas` for always setting
+  the flags, with ecx 0 they keep the ones before (`tests/flags_live.rs`). The profiler shows the
+  main thread's milliseconds a picture, crash reports name the instruction (with BW_SAMPLE).
+
 - 2026-12-21: Speed, step 2: the landscape is drawn by the GPU (`platform/land.rs`): village
   ~130 -> ~175 fps, coast ~173 -> ~268 (800x600, no VSync, unlimited, both ways by turns in one
-  run). CLAUDE.md "Speed". Open: Creature Isle (its addresses, still on the CPU there).
+  run). CLAUDE.md "Speed".
 
 - 2026-12-21: The new frame pace from recomp_kit: refreshes from the display itself, a numbered
   one for each picture, one picture kept ready in fullscreen from 100 Hz on; the setting Display
@@ -119,8 +126,9 @@ may remain.
 ## Next
 
 0. Speed, step 3 (the goal: ~1000 fps on this machine, worst frames counted; recomp_kit
-   GUIDE 8a): the landscape on the GPU in Creature Isle too (addresses by code shape); the models'
-   corners (0x84ba90, 0x856d40, 0x850900, 0x859530, 0x85ab10, a few percent each) onto the GPU;
+   GUIDE 8a): the models' corners onto the GPU (0x84ba90, 0x852c40, 0x85ab10, 0x859530, 0x868c80,
+   0x850cc0, 0x850900, 0x856d40: together ~45% of the profile's listed work in the world, none over 14%);
+   `rt_lookup` (5-6%: indirect calls);
    GL batches across texture changes (bindless textures or arrays: ~230 batches a picture); the
    hitch of ~76,000 WriteFile calls in 2 s (a save in the world, 21% then); worst frame times with
    the frame display; remove the unused front-end recording code (`RECORD_MENU`).

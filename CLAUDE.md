@@ -390,7 +390,8 @@ Speed (2026-12-21; the world at 800x600, VSync off, Max FPS unlimited: ~69 -> ~1
   textures or arrays would join them). The front end's recording for pictures between
   (`menu_step`, `RECORD_MENU`) is off: B&W never draws them, it cost every picture.
 - `lto = "thin"` in the release profile.
-- The landscape on the GPU (`platform/land.rs`, main game only; the user's decision: geometry
+- The landscape on the GPU (`platform/land.rs`, both games: the addresses in it are the main
+  game's, `place` moves them for the add-on, whose code is the same; the user's decision: geometry
   goes to shaders, no rewrites in Rust). 0x874aa0 draws a block of 17x17 cells of 8 bytes (blue,
   green, red, light; height, -, flags u16: 0x80 split, 0x200 hole). `land::patch` changes the EXE
   in memory before discovery: it goes through the dead SSE version's place (0x7a1800) to our hook
@@ -402,6 +403,13 @@ Speed (2026-12-21; the world at 800x600, VSync off, Max FPS unlimited: ~69 -> ~1
   run (the way to compare speed and, with `BW_SHOT=..{t}.png`, pictures). Same scene: village
   ~130 -> ~175 fps, coast ~173 -> ~268; same pictures but for the outermost border (there the
   game's clipping rounds).
+- Something outside may limit the pictures (RivaTuner's RTSSHooks64.dll on this machine: 120 a
+  second, the wait shows in Flip): compare by the report's "ms of the game's main thread a
+  picture", which leaves the waits in Flip out.
+- Flag analysis (`flag_liveness`): an instruction that may leave the flags alone must also count
+  as reading them: shifts by 0, `repe cmps`/`repne scas` with ecx 0 (Creature Isle crashed in the
+  world at 0x68b1bb). To find such a fault: `BW_FLAGS_ALL=1`, `BW_NO_INLINE=1` (delete
+  `compiled.bin` each time); a crash with BW_SAMPLE set names the instruction.
 - Closing the game saves the profile's automatic saved game (slot 20), camera included: test
   runs belong in a copy of the game folder.
 

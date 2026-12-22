@@ -78,8 +78,8 @@ impl Game {
         for s in exe.sections.iter_mut().filter(|s| s.name == "SELFMOD") {
             s.exec = true;
         }
-        // the landscape drawn by the GPU (the add-on: not yet)
-        if title == Title::BlackWhite && !crate::platform::land::patch(&mut exe) {
+        // the landscape drawn by the GPU
+        if !crate::platform::land::patch(&mut exe, title) {
             eprintln!("warning: the landscape's code is not the known one: it stays on the CPU");
         }
         let mut dlls = Vec::new();

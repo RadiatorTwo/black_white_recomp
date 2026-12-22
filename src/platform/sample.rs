@@ -135,7 +135,10 @@ pub fn start() {
                         .iter()
                         .map(|(a, d)| format!("{}: {:.1}%", if *a == 0 { "main".to_string() } else { crate::image::named(*a) }, 100.0 * d.as_secs_f64() / secs))
                         .collect();
-                    log!("sample: the turn held by {}", list.join(", "));
+                    // the main thread's own work, without the waits in Flip: comparable also where
+                    // something limits the pictures (a driver's or an overlay's limit)
+                    let main = held.iter().find(|h| *h.0 == 0).map_or(0.0, |h| h.1.as_secs_f64());
+                    log!("sample: {:.2} ms of the game's main thread a picture, the turn held by {}", 1000.0 * main / flips.max(1) as f64, list.join(", "));
                 }
                 if by_insn() {
                     let mut ins: Vec<_> = insns.drain().collect();
@@ -144,7 +147,7 @@ pub fn start() {
                         log!("sample: insn {:5.1}% {g:#x}", 100.0 * *n as f64 / total as f64);
                     }
                 }
-                for (k, n) in v.iter().take(25) {
+                for (k, n) in v.iter().take(if deep { 120 } else { 25 }) {
                     log!("sample: {:5.1}% {k}", 100.0 * *n as f64 / total as f64);
                 }
                 total = 0;

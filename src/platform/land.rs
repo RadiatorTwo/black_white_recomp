@@ -12,6 +12,7 @@
 
 use super::d3d::{self, OwnProgram};
 use super::mem;
+use crate::game::Title;
 use crate::image::Image;
 use crate::rt::{Cpu, EAX, EDI, ESP};
 use glow::HasContext;
@@ -22,6 +23,36 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 /// The guest function `block` stands for (a lone `ret`, put there by `patch`).
 pub const HOOK: u32 = 0x7a_1860;
+pub const HOOK_ISLE: u32 = place(HOOK, Title::CreatureIsle);
+
+/// Where the running program has what lies at `a` in the main game. The addresses here are the
+/// main game's; the add-on has the same code and tables, moved by as much within each of these
+/// parts (every address used here was compared, instruction by instruction).
+const fn place(a: u32, title: Title) -> u32 {
+    if matches!(title, Title::BlackWhite) {
+        return a;
+    }
+    a + match a {
+        0x7a_1800..=0x7a_18ff => 0x1_8110,
+        0x87_4aa0..=0x87_92df => 0x1_f120,
+        0x8a_a398 => 0x2_afec,
+        0x8a_b270..=0x8a_b418 => 0x2_b078,
+        0x8c_f1c0 => 0x2_d84c,
+        0x8d_151c => 0x2_e288,
+        0x9a_3c14..=0x9a_3c18 => 0x7_0368,
+        0xc3_720c..=0xc3_7bff => 0x7_3580,
+        0xe4_37e0..=0xe8_39f4 => 0x8_8920,
+        0xe9_a130..=0xea_9ea8 => 0x8_4960,
+        0xec_a628..=0xed_d90c => 0x8_4980,
+        0xfa_92dc..=0xfa_93a0 => 0x8_4a68,
+        _ => panic!("no address of the add-on"),
+    }
+}
+
+/// `place` in the running program.
+fn at(a: u32) -> u32 {
+    place(a, super::title())
+}
 
 /// The game's arrays for a block's corners and triangles, and their counts.
 const VERTS: u32 = 0xe4_37e0;
@@ -36,19 +67,24 @@ const CELLS: usize = SIDE * SIDE;
 const CELL_BYTES: usize = CELLS * 8;
 
 /// Lead the block function through `block`; false if the code there is not the one we know.
-pub fn patch(img: &mut Image) -> bool {
+pub fn patch(img: &mut Image, title: Title) -> bool {
+    let at = |a: u32| place(a, title);
+    let mut fld = vec![0xd9, 0x05];
+    fld.extend(at(0x8a_a398).to_le_bytes());
+    let mut count = vec![0xa1];
+    count.extend(at(INDEX_COUNT).to_le_bytes());
     let known: [(u32, &[u8]); 4] = [
         // je past the call of the SSE version
         (0x87_4ab5, &[0x74, 0x0c, 0xe8]),
         (0x87_4ac3, &[0x8b, 0x8a, 0x30, 0x09, 0x00, 0x00]),
-        (0x87_5349, &[0xa1, 0xa4, 0x9e, 0xea, 0x00]),
+        (0x87_5349, &count),
         // fld [0x8aa398] in the last pass's function
-        (0x87_90f3, &[0xd9, 0x05, 0x98, 0xa3, 0x8a, 0x00]),
+        (0x87_90f3, &fld),
     ];
-    if known.iter().any(|(a, b)| img.read(*a, b.len()).as_deref() != Some(b)) {
+    if known.iter().any(|(a, b)| img.read(at(*a), b.len()).as_deref() != Some(b)) {
         return false;
     }
-    let rel = |from: u32, to: u32| to.wrapping_sub(from + 4).to_le_bytes();
+    let rel = |from: u32, to: u32| at(to).wrapping_sub(at(from) + 4).to_le_bytes();
     let (first, last) = (0x7a_1800u32, 0x7a_1820u32);
     let mut code = vec![0x8b, 0xfa, 0xe8]; // mov edi, edx; call HOOK
     code.extend(rel(first + 3, HOOK));
@@ -56,23 +92,24 @@ pub fn patch(img: &mut Image) -> bool {
     code.extend(rel(first + 14, 0x87_4ac3)); // the game's loops
     code.push(0xe9);
     code.extend(rel(first + 19, 0x87_5349)); // past them
-    img.write(first, &code);
+    img.write(at(first), &code);
     let mut code = vec![0x66, 0x83, 0x3d]; // cmp word [VERT_COUNT], 0
-    code.extend(VERT_COUNT.to_le_bytes());
+    code.extend(at(VERT_COUNT).to_le_bytes());
     code.extend([0, 0x75, 11]); // jne
     code.extend([0x53, 0x55, 0x56, 0x8b, 0xf1, 0x57, 0xe9]); // its pushes, mov esi, ecx; jmp
     code.extend(rel(last + 17, 0x87_923b));
-    code.extend([0xd9, 0x05, 0x98, 0xa3, 0x8a, 0x00, 0xe9]); // the instruction replaced; jmp
+    code.extend(&fld);
+    code.push(0xe9); // the instruction replaced; jmp
     code.extend(rel(last + 28, 0x87_90f9));
-    img.write(last, &code);
-    img.write(HOOK, &[0xc3]);
+    img.write(at(last), &code);
+    img.write(at(HOOK), &[0xc3]);
     let mut jump = vec![0x90, 0x90, 0xe9];
     jump.extend(rel(0x87_4ab8, first));
-    img.write(0x87_4ab5, &jump);
+    img.write(at(0x87_4ab5), &jump);
     let mut jump = vec![0xe9];
     jump.extend(rel(0x87_90f4, last));
     jump.push(0x90);
-    img.write(0x87_90f3, &jump);
+    img.write(at(0x87_90f3), &jump);
     true
 }
 
@@ -119,11 +156,11 @@ pub fn block(c: &mut Cpu) {
         return;
     }
     let m = mem();
-    m.wr32(INDEX_COUNT, 3);
-    m.wr16(VERT_COUNT, 0);
-    m.wr32(INDICES, 0);
-    m.wr16(INDICES + 4, 0);
-    m.wr32(VERTS + 0x10, 0xff00_0000);
+    m.wr32(at(INDEX_COUNT), 3);
+    m.wr16(at(VERT_COUNT), 0);
+    m.wr32(at(INDICES), 0);
+    m.wr16(at(INDICES) + 4, 0);
+    m.wr32(at(VERTS) + 0x10, 0xff00_0000);
     BLOCK.set(Block { at: c.r[EDI], ready: false, slot: 0, first: 0, count: 0 });
     c.r[EAX] = 1;
 }
@@ -132,10 +169,11 @@ pub fn block(c: &mut Cpu) {
 /// block's passes, which is drawn then. `from`: where the game's function that made it (0x82f810)
 /// was called from.
 pub fn draw(verts: u32, n: u32, idx: u32, from: u32) -> bool {
-    if verts != VERTS || n != 0 || !matches!(idx, INDICES | COAST_INDICES) {
+    if verts != at(VERTS) || n != 0 || (idx != at(INDICES) && idx != at(COAST_INDICES)) {
         return false;
     }
-    let pass = match from {
+    // the place in the main game's code
+    let pass = match from.wrapping_sub(at(0x87_4aa0) - 0x87_4aa0) {
         0x87_9073 => Pass::Under,
         0x87_5574 => Pass::Detail,
         0x87_5627 => Pass::Ground,
@@ -338,25 +376,25 @@ impl Land {
         let mut w = [0.0f32; 32];
         for k in 0..3 {
             for c in 0..4 {
-                w[4 * k + c] = f(0xea_9e40 + 4 * k as u32 + 12 * c as u32);
+                w[4 * k + c] = f(at(0xea_9e40) + 4 * k as u32 + 12 * c as u32);
             }
         }
-        let strength = i(0xc3_7228);
-        w[12..16].copy_from_slice(&[f(0xe8_39f0), f(0xe8_39f4), f(0xe8_39e0), f(0xc3_720c)]);
-        w[16..20].copy_from_slice(&[f(0x8a_b414), f(0xc3_7220), f(0xc3_7224), f(0xe9_b6dc)]);
-        w[20..24].copy_from_slice(&[f(0xc3_7214), f(0xc3_7218), f(0xc3_721c), (256 - strength) as f32]);
-        if i(0xfa_9398) != 0 {
-            (w[24], w[25]) = (f(0xfa_939c), f(0xfa_93a0));
+        let strength = i(at(0xc3_7228));
+        w[12..16].copy_from_slice(&[f(at(0xe8_39f0)), f(at(0xe8_39f4)), f(at(0xe8_39e0)), f(at(0xc3_720c))]);
+        w[16..20].copy_from_slice(&[f(at(0x8a_b414)), f(at(0xc3_7220)), f(at(0xc3_7224)), f(at(0xe9_b6dc))]);
+        w[20..24].copy_from_slice(&[f(at(0xc3_7214)), f(at(0xc3_7218)), f(at(0xc3_721c)), (256 - strength) as f32]);
+        if i(at(0xfa_9398)) != 0 {
+            (w[24], w[25]) = (f(at(0xfa_939c)), f(at(0xfa_93a0)));
         }
-        if i(0xec_a628) != 0 && m.rd8(m.rd32(0xec_a64c) + 5) & 0x10 == 0 {
-            (w[26], w[27]) = (f(0xec_a62c), f(0xec_a630));
+        if i(at(0xec_a628)) != 0 && m.rd8(m.rd32(at(0xec_a64c)) + 5) & 0x10 == 0 {
+            (w[26], w[27]) = (f(at(0xec_a62c)), f(at(0xec_a630)));
         }
-        let haze = m.rd32(0xe9_b6d8);
+        let haze = m.rd32(at(0xe9_b6d8));
         w[28..32].copy_from_slice(&[(haze >> 16 & 255) as f32, (haze >> 8 & 255) as f32, (haze & 255) as f32, strength as f32]);
 
         // the texture's coordinates and the distance the pass fades by
         let kind = i(b.at + 0x938);
-        let (step, detail, shift) = (f(0x8a_b3d8), f(0x9a_3c18), f(0x9a_3c14));
+        let (step, detail, shift) = (f(at(0x8a_b3d8)), f(at(0x9a_3c18)), f(at(0x9a_3c14)));
         let (du, dv) = (of(0x9c4), of(0x9c8));
         let (col, row) = (Flat([step, 0.0, 0.0]), Flat([0.0, step, 0.0]));
         let fine = |u: Flat, v: Flat| (u.scale(detail).plus(du + shift), v.scale(detail).plus(dv + shift));
@@ -367,24 +405,24 @@ impl Land {
         };
         // from a line on the land (constants at `k`: slopes and a point of it)
         let away = |u: Flat, v: Flat, k: u32| {
-            let x = v.scale(f(0x8d_151c)).plus(of(0x90c)).plus(-f(k + 0xc)).scale(f(k + 8));
-            let z = u.scale(f(0x8d_151c)).plus(of(0x910)).plus(-f(k + 0x14)).scale(f(k));
+            let x = v.scale(f(at(0x8d_151c))).plus(of(0x90c)).plus(-f(k + 0xc)).scale(f(k + 8));
+            let z = u.scale(f(at(0x8d_151c))).plus(of(0x910)).plus(-f(k + 0x14)).scale(f(k));
             x.add(z.scale(-1.0))
         };
         let none = Flat([0.0; 3]);
-        let whole = f(0x8a_b270);
+        let whole = f(at(0x8a_b270));
         let (uv, d, mode, end, slope) = match pass {
             Pass::Under => (by(u, v, 0x958), none, 0.0, 0.0, 0.0),
             Pass::Ground => ((u, v), none, 0.0, 0.0, 0.0),
             Pass::Detail => (fine(u, v), none, 0.0, 0.0, 0.0),
-            Pass::Fading => (fine(u, v), away(u, v, 0xe9_c508), 1.0, f(0xe9_c52c), whole / f(0xe9_c528)),
+            Pass::Fading => (fine(u, v), away(u, v, at(0xe9_c508)), 1.0, f(at(0xe9_c52c)), whole / f(at(0xe9_c528))),
             Pass::Coast => {
                 let (mut u, mut v) = if kind == 2 { fine(u, v) } else { (u, v) };
                 if matches!(kind, 1 | 2) {
-                    (u, v) = (u.plus(-du).scale(f(0x8a_b418)), v.plus(-dv).scale(f(0x8a_b418)));
+                    (u, v) = (u.plus(-du).scale(f(at(0x8a_b418))), v.plus(-dv).scale(f(at(0x8a_b418))));
                 }
-                let k = f(0x8c_f1c0);
-                ((u.scale(k), v.scale(k)), away(u, v, 0xe9_c530), 2.0, f(0xe9_c554), whole / f(0xe9_c550))
+                let k = f(at(0x8c_f1c0));
+                ((u.scale(k), v.scale(k)), away(u, v, at(0xe9_c530)), 2.0, f(at(0xe9_c554)), whole / f(at(0xe9_c550)))
             }
             Pass::Over => (by(col, row, 0x988), none, 0.0, 0.0, 0.0),
         };
@@ -428,7 +466,7 @@ impl Land {
     /// Bring the block's cells, its triangles and the light into the buffers where they changed.
     fn load(&mut self, gl: &glow::Context, b: &mut Block) {
         let m = mem();
-        let light = m.slice(0xed_d90c, 1024);
+        let light = m.slice(at(0xed_d90c), 1024);
         if self.light_is != light {
             unsafe {
                 gl.bind_buffer(glow::UNIFORM_BUFFER, Some(self.light));
@@ -461,15 +499,15 @@ impl Land {
         b.ready = true;
 
         let (lod, edges) = (m.rd32(b.at + 0x930).min(4), m.rd32(b.at + 0x93c));
-        let (holes, mirror) = (m.rd32(b.at + 0x934) == 0, m.rd32(0xfa_92dc) != 0);
+        let (holes, mirror) = (m.rd32(b.at + 0x934) == 0, m.rd32(at(0xfa_92dc)) != 0);
         let key = lod | (holes as u32) << 4 | (mirror as u32) << 5 | edges << 8;
         if let Some(l) = s.lists.iter().find(|l| l.0 == key) {
             (b.first, b.count) = (l.1, l.2);
             return;
         }
-        let trim = [0, 1, 2, 3, 4].map(|k| m.rd32(0xe9_a130 + 24 * edges + 4 * k));
+        let trim = [0, 1, 2, 3, 4].map(|k| m.rd32(at(0xe9_a130) + 24 * edges + 4 * k));
         let seam: Vec<u16> = match seam(lod, edges).filter(|_| trim[0] != 0) {
-            Some((at, n)) => (0..3 * n).map(|k| m.rd16(at + 2 * k)).collect(),
+            Some((list, n)) => (0..3 * n).map(|k| m.rd16(at(list) + 2 * k)).collect(),
             None => Vec::new(),
         };
         let list = triangles(&s.cells[..], lod, [trim[1], trim[2], trim[3], trim[4]], holes, mirror, &seam);
