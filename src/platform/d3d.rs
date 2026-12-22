@@ -24,7 +24,7 @@
 
 use super::{Import, alloc, arg, com_new, ddraw, guest_call, log, mem, new_cstr};
 use crate::rt::Cpu;
-use glow::HasContext;
+use super::gl_thread::Context;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
@@ -971,7 +971,7 @@ ivec2 texels() {{
 /// differ from triangle to triangle, with `alpha_op` the alpha operation too: the vertex shader has
 /// them as outputs (`flat out`: `int slot`, from `Render::slot`, `int alpha_func`, `float
 /// alpha_ref`, `ivec3 alpha_op`).
-pub(super) fn many_program(gl: &glow::Context, vs: &str, alpha_op: bool) -> OwnProgram {
+pub(super) fn many_program(gl: &Context, vs: &str, alpha_op: bool) -> OwnProgram {
     let prog = super::gl::compile(gl, vs, &format!("{}{FS}", many_textures(alpha_op)));
     let mut u = Uniforms::of(gl, prog);
     let units: Vec<i32> = (0..SLOTS as i32).map(|k| FIRST_UNIT as i32 + k).collect();
@@ -1004,7 +1004,7 @@ pub(super) struct Uniforms {
 }
 
 impl Uniforms {
-    fn of(gl: &glow::Context, prog: glow::Program) -> Uniforms {
+    fn of(gl: &Context, prog: glow::Program) -> Uniforms {
         let l = |n: &str| unsafe { gl.get_uniform_location(prog, n) };
         Uniforms {
             size: l("size"),
@@ -1294,7 +1294,7 @@ thread_local! {
 
 /// Run `f` with the GL side, its framebuffer bound and loaded with the render target's pixels.
 /// Nothing without a window or a render target.
-fn with_render<R>(f: impl FnOnce(&mut Render, &State, &glow::Context) -> R) -> Option<R> {
+fn with_render<R>(f: impl FnOnce(&mut Render, &State, &Context) -> R) -> Option<R> {
     let target = STATE.with_borrow(|st| st.target);
     let info = ddraw::info(target)?;
     let win = super::display::draw_size();
@@ -1327,6 +1327,8 @@ pub fn finish() {
                 r.flush_batch(&g.gl);
             }
         });
+        // the GL thread goes on with it while the game waits for the picture's turn
+        g.gl.submit();
     });
 }
 
@@ -1435,13 +1437,13 @@ pub struct Uniform {
 }
 
 impl Uniform {
-    pub fn new(gl: &glow::Context, p: &OwnProgram, name: &str) -> Uniform {
+    pub fn new(gl: &Context, p: &OwnProgram, name: &str) -> Uniform {
         Uniform { loc: unsafe { gl.get_uniform_location(p.prog, name) }, last: Vec::new() }
     }
 
     /// Set it (vec2s or vec3s by `n`) when `v` differs from what it has; the program must be
     /// in use (after `Own::apply`).
-    pub fn set(&mut self, gl: &glow::Context, n: usize, v: &[f32]) {
+    pub fn set(&mut self, gl: &Context, n: usize, v: &[f32]) {
         if self.last == v {
             return;
         }
@@ -1456,14 +1458,14 @@ impl Uniform {
     }
 }
 
-pub fn own_program(gl: &glow::Context, vs: &str) -> OwnProgram {
+pub fn own_program(gl: &Context, vs: &str) -> OwnProgram {
     let prog = super::gl::compile(gl, vs, &format!("{ONE_TEXTURE}{FS}"));
     OwnProgram { prog, u: Uniforms::of(gl, prog) }
 }
 
 /// What a draw of our own gets (`own_draw`).
 pub struct Own<'a> {
-    pub gl: &'a glow::Context,
+    pub gl: &'a Context,
     r: &'a mut Render,
     st: &'a State,
 }
@@ -1657,7 +1659,7 @@ fn widen(r @ [x, y, w, h]: [u32; 4], size: (u32, u32), m: f32) -> [f32; 4] {
 }
 
 impl Render {
-    fn new(gl: &glow::Context) -> Render {
+    fn new(gl: &Context) -> Render {
         let OwnProgram { prog, u } = many_program(gl, VS, false);
         unsafe {
             let vao = gl.create_vertex_array().expect("GL vertex array");
@@ -1735,7 +1737,7 @@ impl Render {
 
     /// The samples per pixel of the framebuffer (`display::msaa`, at most what GL has; 0: not
     /// multisampled).
-    fn samples(gl: &glow::Context) -> u32 {
+    fn samples(gl: &Context) -> u32 {
         static MAX: OnceLock<u32> = OnceLock::new();
         let max = *MAX.get_or_init(|| unsafe { gl.get_parameter_i32(glow::MAX_SAMPLES) }.max(0) as u32);
         let n = super::display::msaa().min(max);
@@ -1753,7 +1755,7 @@ impl Render {
     }
 
     /// Bind the framebuffer for `target`: sized for it in a window of `win`, holding its pixels.
-    fn bind(&mut self, gl: &glow::Context, target: u32, info: &ddraw::Info, win: (u32, u32)) {
+    fn bind(&mut self, gl: &Context, target: u32, info: &ddraw::Info, win: (u32, u32)) {
         let margin = super::wide::margin();
         let phys = Render::phys(((info.w as f32 + 2.0 * margin).round() as u32, info.h), win);
         // a new size only between pictures (or with nothing drawn): the drawing is lost
@@ -1842,7 +1844,7 @@ impl Render {
     }
 
     /// Write the colour texture to the target's pixels.
-    fn write_back(&mut self, gl: &glow::Context, info: &ddraw::Info) {
+    fn write_back(&mut self, gl: &Context, info: &ddraw::Info) {
         self.flush_batch(gl);
         let (w, h) = (info.w, info.h);
         let mut buf = vec![0u8; (w * h * 4) as usize];
@@ -1877,7 +1879,7 @@ impl Render {
     /// framebuffer into them, shrunk (between the margins). The framebuffer is bound afterwards.
     /// Multisampled, the framebuffer can be blitted only at its size: the copy goes through
     /// the colour texture.
-    fn copy(&mut self, gl: &glow::Context, up: bool) {
+    fn copy(&mut self, gl: &Context, up: bool) {
         let (w, h) = (self.size.0 as i32, self.size.1 as i32);
         let (x0, x1) = (self.edge(0.0, 0.0).0, self.edge(w as f32, 0.0).0);
         let ph = self.phys.1 as i32;
@@ -1911,7 +1913,7 @@ impl Render {
 
     /// Multisampled: average each pixel's samples into the colour texture. The framebuffer
     /// is bound afterwards.
-    fn resolve(&mut self, gl: &glow::Context) {
+    fn resolve(&mut self, gl: &Context) {
         if self.samples <= 1 {
             return;
         }
@@ -1929,7 +1931,7 @@ impl Render {
 
     /// Draw only into a rectangle (x, y, width, height; y down; the target's pixels; one over
     /// the whole width reaches over the margins too).
-    fn scissor(&mut self, gl: &glow::Context, r: [u32; 4]) {
+    fn scissor(&mut self, gl: &Context, r: [u32; 4]) {
         if self.cache.scissor == Some(r) {
             return;
         }
@@ -1945,7 +1947,7 @@ impl Render {
         self.cache.scissor = Some(r);
     }
 
-    fn clear(&mut self, gl: &glow::Context, viewport: [u32; 4], rects: &[[i32; 4]], flags: u32, color: u32, z: f32) {
+    fn clear(&mut self, gl: &Context, viewport: [u32; 4], rects: &[[i32; 4]], flags: u32, color: u32, z: f32) {
         self.flush_batch(gl);
         if let Some(rec) = &mut self.rec {
             rec.ops.push(Op::Clear { viewport, rects: rects.to_vec(), flags, color, z });
@@ -1982,7 +1984,7 @@ impl Render {
     }
 
     /// The GL texture of a texture surface, loaded again when its pixels changed.
-    fn texture(&mut self, gl: &glow::Context, surface: u32) -> Option<glow::Texture> {
+    fn texture(&mut self, gl: &Context, surface: u32) -> Option<glow::Texture> {
         let info = ddraw::info(surface)?;
         if self.textures.get(&surface).is_none_or(|t| t.stamp != info.stamp) {
             // waiting draws may use the texture's old pixels
@@ -2018,7 +2020,7 @@ impl Render {
     }
 
     /// The GL texture of a surface that carries the mark of a shadow (`shadows.rs`): drawn by GL.
-    fn shadow(&mut self, gl: &glow::Context, surface: u32, info: &ddraw::Info, whose: u32) -> glow::Texture {
+    fn shadow(&mut self, gl: &Context, surface: u32, info: &ddraw::Info, whose: u32) -> glow::Texture {
         let touched = super::gl::TOUCHED.load(std::sync::atomic::Ordering::Relaxed);
         let t = self.textures.entry(surface).or_insert_with(|| Tex { tex: super::gl::texture(gl, false), stamp: 0 });
         if t.stamp == 0 {
@@ -2048,7 +2050,7 @@ impl Render {
 
     /// Queue a blit of `src`'s rectangle `sr` to the rectangle `dr` (`blit`): a textured quad
     /// whose colour-keyed texels fail the alpha test.
-    fn blit(&mut self, gl: &glow::Context, src: u32, info: &ddraw::Info, dr: [i32; 4], sr: [i32; 4], key: Option<(u32, u32)>) {
+    fn blit(&mut self, gl: &Context, src: u32, info: &ddraw::Info, dr: [i32; 4], sr: [i32; 4], key: Option<(u32, u32)>) {
         if self.blits.get(&(src, key)).is_none_or(|t| t.stamp != info.stamp) {
             self.flush_batch(gl);
         }
@@ -2090,7 +2092,7 @@ impl Render {
     }
 
     /// Queue vertices to draw with `pipe`: they join the waiting ones when its state is theirs.
-    fn queue(&mut self, gl: &glow::Context, pipe: Pipe, verts: &[Vertex]) {
+    fn queue(&mut self, gl: &Context, pipe: Pipe, verts: &[Vertex]) {
         let state = pipe.merged();
         if self.batch != Some(state) {
             self.flush_batch(gl);
@@ -2108,7 +2110,7 @@ impl Render {
 
     /// The slot with `pipe`'s texture (-1: it has none), bound if it is not yet. None: waiting draws
     /// use all slots, they must be drawn first (and none of them is free until then).
-    pub(super) fn slot(&mut self, gl: &glow::Context, pipe: &Pipe) -> Option<i32> {
+    pub(super) fn slot(&mut self, gl: &Context, pipe: &Pipe) -> Option<i32> {
         let Some(tex) = pipe.tex else { return Some(-1) };
         let want = Some((tex, self.cache.sampling(gl, &pipe.ts)));
         let k = match self.slots.iter().position(|s| *s == want) {
@@ -2150,7 +2152,7 @@ impl Render {
     }
 
     /// Queue a draw: it joins the waiting ones when its state is theirs.
-    fn draw(&mut self, gl: &glow::Context, st: &State, mode: u32, verts: &[Vertex]) {
+    fn draw(&mut self, gl: &Context, st: &State, mode: u32, verts: &[Vertex]) {
         let tex = if st.tex[0] != 0 { self.texture(gl, st.tex[0]) } else { None };
         let mut rs = [0; 64];
         rs.copy_from_slice(&st.rs[..64]);
@@ -2165,7 +2167,7 @@ impl Render {
 
     /// Draw the front end's last picture again, its parts `t` of the way from where they were
     /// in the one before (0) to where they are (1).
-    fn replay(&mut self, gl: &glow::Context, t: f32) {
+    fn replay(&mut self, gl: &Context, t: f32) {
         let Some(menu) = self.menu.take() else { return };
         let (rec, from) = (self.rec.take(), std::mem::take(&mut self.from));
         let back = 1.0 - t;
@@ -2215,7 +2217,7 @@ impl Render {
         self.rec = rec;
     }
 
-    fn flush_land(&mut self, gl: &glow::Context) {
+    fn flush_land(&mut self, gl: &Context) {
         if let Some(mut l) = self.land.take() {
             l.flush(self, gl);
             self.land = Some(l);
@@ -2223,7 +2225,7 @@ impl Render {
     }
 
     /// Draw the waiting draws.
-    fn flush_batch(&mut self, gl: &glow::Context) {
+    fn flush_batch(&mut self, gl: &Context) {
         self.flush_land(gl);
         if let Some(mut m) = self.models.take() {
             m.flush(self, gl);
@@ -2263,7 +2265,7 @@ impl Render {
     /// the device's fragment shader; `u` its uniforms). Only what differs from what GL has is
     /// sent (`Cache`): draws of the device, the ground and the objects take turns, and each GL
     /// call costs the driver's thread.
-    pub(super) fn apply(&mut self, gl: &glow::Context, prog: glow::Program, u: &Uniforms, pipe: &Pipe) {
+    pub(super) fn apply(&mut self, gl: &Context, prog: glow::Program, u: &Uniforms, pipe: &Pipe) {
         self.lost();
         if self.bound && self.applied == Some((prog, *pipe)) {
             return;
@@ -2295,7 +2297,7 @@ impl Render {
                     .enumerate()
                 {
                     if have[k] != want[k] {
-                        if k == 4 && c.max_aniso <= 1.0 {
+                        if k == 4 && max_aniso(gl) <= 1.0 {
                             // no anisotropic filtering in this GL
                         } else if k == 4 {
                             gl.tex_parameter_f32(glow::TEXTURE_2D, name, want[k] as f32);
@@ -2439,6 +2441,12 @@ impl Render {
     }
 }
 
+/// GL's highest anisotropy (1: none), asked once.
+fn max_aniso(gl: &Context) -> f32 {
+    static MAX: OnceLock<f32> = OnceLock::new();
+    *MAX.get_or_init(|| unsafe { gl.get_parameter_f32(glow::MAX_TEXTURE_MAX_ANISOTROPY) }.max(1.0))
+}
+
 /// The GL state `apply` set, so that it sets only what changes (None: not known).
 #[derive(Default)]
 struct Cache {
@@ -2446,8 +2454,6 @@ struct Cache {
     tex: Option<glow::Texture>,
     /// per texture: magnification and minification filter, wrap s and t, anisotropy
     tex_params: HashMap<glow::Texture, [i32; 5]>,
-    /// GL's highest anisotropy (1: none; 0: not asked yet)
-    max_aniso: f32,
     /// per program: the fragment shader's uniforms
     fs: HashMap<glow::Program, FsUniforms>,
     blend: Option<Option<(u32, u32)>>,
@@ -2461,7 +2467,7 @@ struct Cache {
 impl Cache {
     /// How a texture is sampled with the stage states `ts`: magnification and minification filter,
     /// wrap s and t, anisotropy.
-    fn sampling(&mut self, gl: &glow::Context, ts: &[u32; 32]) -> [i32; 5] {
+    fn sampling(&mut self, gl: &Context, ts: &[u32; 32]) -> [i32; 5] {
         let filter = |f: u32| if f >= 2 { glow::LINEAR } else { glow::NEAREST } as i32;
         let wrap = |a: u32| match a {
             2 => glow::MIRRORED_REPEAT,
@@ -2474,10 +2480,7 @@ impl Cache {
         let choice = super::display::texture_filter();
         let smooth = ts[TSS_MINFILTER] >= 2 && choice >= 1;
         let min = if smooth { glow::LINEAR_MIPMAP_LINEAR as i32 } else { filter(ts[TSS_MINFILTER]) };
-        if self.max_aniso == 0.0 {
-            self.max_aniso = unsafe { gl.get_parameter_f32(glow::MAX_TEXTURE_MAX_ANISOTROPY) }.max(1.0);
-        }
-        let aniso = if smooth { (choice as f32).clamp(1.0, self.max_aniso) as i32 } else { 1 };
+        let aniso = if smooth { (choice as f32).clamp(1.0, max_aniso(gl)) as i32 } else { 1 };
         [filter(ts[TSS_MAGFILTER]), min, wrap(ts[TSS_ADDRESSU]), wrap(ts[TSS_ADDRESSV]), aniso]
     }
 }

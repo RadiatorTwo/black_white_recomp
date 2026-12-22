@@ -15,7 +15,7 @@ use super::mem;
 use crate::game::Title;
 use crate::image::Image;
 use crate::rt::{Cpu, EAX, EDI, EDX, ESI, ESP};
-use glow::HasContext;
+use super::gl_thread::Context;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -412,7 +412,7 @@ pub struct Land {
 }
 
 impl Land {
-    pub fn new(gl: &glow::Context) -> Land {
+    pub fn new(gl: &Context) -> Land {
         let prog = d3d::many_program(gl, VS, false);
         unsafe {
             // the shader's two buffers stay bound to texture units nothing else uses
@@ -472,7 +472,7 @@ impl Land {
 
     /// Queue a pass of the block being drawn: it joins the waiting ones when their state is its.
     /// `state`: the device's, with the block's texture; `test`: its alpha test.
-    pub(super) fn queue(&mut self, r: &mut Render, gl: &glow::Context, pipe: Pipe, state: &Pipe, test: (u32, u32), pass: Pass) {
+    pub(super) fn queue(&mut self, r: &mut Render, gl: &Context, pipe: Pipe, state: &Pipe, test: (u32, u32), pass: Pass) {
         let mut b = BLOCK.get();
         if !b.ready {
             self.load(r, gl, &mut b);
@@ -500,7 +500,7 @@ impl Land {
     }
 
     /// Draw the waiting passes.
-    pub(super) fn flush(&mut self, r: &mut Render, gl: &glow::Context) {
+    pub(super) fn flush(&mut self, r: &mut Render, gl: &Context) {
         let Some(pipe) = self.pipe.take() else { return };
         let n = self.waiting.len();
         // the triangles are in the order that faces the viewer, clockwise: the game leaves the
@@ -522,7 +522,7 @@ impl Land {
             gl.buffer_sub_data_u8_slice(glow::TEXTURE_BUFFER, (self.row_at * ROW * 16) as i32, bytes);
             let bases: Vec<i32> = (0..n).map(|k| ((self.row_at + k) * CELLS) as i32).collect();
             gl.bind_vertex_array(Some(self.vao));
-            super::gl::multi_draw(gl, &self.counts, &self.starts, &bases);
+            gl.multi_draw(&self.counts, &self.starts, &bases);
             gl.bind_vertex_array(None);
         }
         self.row_at += n;
@@ -629,7 +629,7 @@ impl Land {
     }
 
     /// Bring the block's cells, its triangles and the light into the buffers where they changed.
-    fn load(&mut self, r: &mut Render, gl: &glow::Context, b: &mut Block) {
+    fn load(&mut self, r: &mut Render, gl: &Context, b: &mut Block) {
         let m = mem();
         let light = m.slice(at(0xed_d90c), 1024);
         if self.light_is != light {

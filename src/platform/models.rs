@@ -24,7 +24,7 @@ use super::mem;
 use crate::game::Title;
 use crate::image::Image;
 use crate::rt::{Cpu, EAX, EBP, ECX, ESP};
-use glow::HasContext;
+use super::gl_thread::Context;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -372,7 +372,7 @@ fn bytes_of<T: Copy>(v: &[T]) -> &[u8] {
 }
 
 impl Models {
-    pub fn new(gl: &glow::Context) -> Models {
+    pub fn new(gl: &Context) -> Models {
         let prog = d3d::many_program(gl, VS, true);
         unsafe {
             // the shader's two buffers stay bound to texture units nothing else uses
@@ -429,7 +429,7 @@ impl Models {
 
     /// Queue a mesh to be drawn with `pipe`: it joins the waiting ones when their state is its.
     /// `state`: the device's, with the mesh's texture.
-    pub(super) fn queue(&mut self, r: &mut Render, gl: &glow::Context, pipe: Pipe, state: &Pipe, mesh: Mesh, alpha: Alpha) {
+    pub(super) fn queue(&mut self, r: &mut Render, gl: &Context, pipe: Pipe, state: &Pipe, mesh: Mesh, alpha: Alpha) {
         if self.pipe != Some(pipe) {
             self.flush(r, gl);
             self.pipe = Some(pipe);
@@ -471,7 +471,7 @@ impl Models {
     }
 
     /// Draw the waiting meshes.
-    pub(super) fn flush(&mut self, r: &mut Render, gl: &glow::Context) {
+    pub(super) fn flush(&mut self, r: &mut Render, gl: &Context) {
         let Some(pipe) = self.pipe.take() else { return };
         if self.rows.is_empty() {
             return;
@@ -494,7 +494,7 @@ impl Models {
     }
 
     /// Set GL up for a draw with `pipe`, the waiting data brought to their buffer.
-    fn start(&mut self, r: &mut Render, gl: &glow::Context, pipe: &Pipe, alone: i32) {
+    fn start(&mut self, r: &mut Render, gl: &Context, pipe: &Pipe, alone: i32) {
         r.apply(gl, self.prog.prog, &self.prog.u, pipe);
         unsafe {
             if self.alone_is != alone {
@@ -556,7 +556,7 @@ impl Models {
 
     /// Bring a mesh into the buffers if it is new or changed: its key in `slots`, first corner,
     /// first index and count of indices.
-    fn load(&mut self, r: &mut Render, gl: &glow::Context, from: &Mesh, skinned: bool) -> (u32, usize, usize, usize) {
+    fn load(&mut self, r: &mut Render, gl: &Context, from: &Mesh, skinned: bool) -> (u32, usize, usize, usize) {
         let m = mem();
         let mesh = from.at;
         // one mesh with other offsets is another (two under one key only take each other's place)

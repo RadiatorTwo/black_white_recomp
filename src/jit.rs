@@ -134,6 +134,7 @@ pub fn compile_cached(
     jb.symbol("rt_yield", rt::rt_yield as *const u8);
     jb.symbol("rt_hook", rt::rt_hook as *const u8);
     jb.symbol("rt_poll", &rt::POLL as *const _ as *const u8);
+    jb.symbol("rt_direct", rt::DIRECT.as_ptr() as *const u8);
     let mut module = JITModule::new(jb);
     let tcfg = module.target_config();
     let ptr = tcfg.pointer_type();
@@ -168,6 +169,9 @@ pub fn compile_cached(
     let h_hook = decl("rt_hook", &sig(host_cc, &[ptr, I32], None));
     let d_poll = module
         .declare_data("rt_poll", Linkage::Import, true, false)
+        .unwrap();
+    let d_direct = module
+        .declare_data("rt_direct", Linkage::Import, true, false)
         .unwrap();
 
     let ids: BTreeMap<u32, FuncId> = prog
@@ -250,6 +254,7 @@ pub fn compile_cached(
                         mxcsr_set: module.declare_func_in_func(h_mxcsr_set, b.func),
                         yield_: module.declare_func_in_func(h_yield, b.func),
                         poll: module.declare_data_in_func(d_poll, b.func),
+                        direct: module.declare_data_in_func(d_direct, b.func),
                         guest_sig: b.import_signature(guest_sig.clone()),
                     };
                     let mut get_fn =
@@ -411,15 +416,25 @@ pub fn compile_cached(
     assert_eq!(hooks.len(), originals.len(), "a function hooked twice");
     let (dense, dense_base) = Dispatch::dense(&table);
     let far = table.partition_point(|e| ((e.0 - dense_base) as usize) < dense.len());
-    let _ = DISPATCH.set(Dispatch {
+    let far_direct = Dispatch::far_direct(&table[far..]);
+    let dispatch = Dispatch {
         table,
         dense,
         dense_base,
         far,
+        far_direct,
         foreign_stub,
         enter,
         hooks,
-    });
+    };
+    // (a second program in one process, in tests, keeps the first one's)
+    if DISPATCH.set(dispatch).is_ok() {
+        for &(a, p) in &DISPATCH.get().unwrap().table {
+            if let Some(d) = rt::DIRECT.get(a.rotate_right(4) as usize) {
+                d.store(p, Ordering::Relaxed);
+            }
+        }
+    }
     Compiled {
         _module: module,
         enter,

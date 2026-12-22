@@ -191,7 +191,7 @@ pub fn start() {
                     // the main thread's own work, without the waits in Flip: comparable also where
                     // something limits the pictures (a driver's or an overlay's limit)
                     let main = held.iter().find(|h| *h.0 == 0).map_or(0.0, |h| h.1.as_secs_f64());
-                    log!("sample: {:.2} ms of the game's main thread a picture, the turn held by {}", 1000.0 * main / flips.max(1) as f64, list.join(", "));
+                    log!("sample: {:.2} ms of the game's main thread a picture, {}, the turn held by {}", 1000.0 * main / flips.max(1) as f64, super::gl_thread::report(flips), list.join(", "));
                 }
                 if by_insn() {
                     let mut ins: Vec<_> = insns.drain().collect();

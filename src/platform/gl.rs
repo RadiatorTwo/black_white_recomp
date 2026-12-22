@@ -2,14 +2,12 @@
 //! frame (DirectDraw: menus, the software renderer) uploaded as a texture, or a texture
 //! something else rendered (the Glide scene); a video and the dialog overlay go on top.
 
-use glow::HasContext;
-use glutin::context::{ContextApi, ContextAttributesBuilder, GlProfile, NotCurrentGlContext, PossiblyCurrentContext, Version};
+use super::gl_thread::Context;
+use glutin::context::{ContextApi, ContextAttributesBuilder, GlProfile, Version};
 use glutin::config::GlConfig;
 use glutin::display::{GetGlDisplay, GlDisplay};
-use glutin::surface::{GlSurface, Surface, SwapInterval, WindowSurface};
 use glutin_winit::GlWindow;
 use raw_window_handle::HasWindowHandle;
-use std::num::NonZeroU32;
 use winit::event_loop::ActiveEventLoop;
 use winit::window::{Window, WindowAttributes};
 
@@ -17,10 +15,10 @@ use winit::window::{Window, WindowAttributes};
 pub const GLSL: &str = "#version 330 core\n";
 
 pub struct Gl {
-    pub gl: glow::Context,
-    surface: Surface<WindowSurface>,
-    context: PossiblyCurrentContext,
+    pub gl: Context,
     blit: glow::Program,
+    /// `blit`'s uniforms: rect, tex, words, flip, gamma
+    u: [Option<glow::UniformLocation>; 5],
     vao: glow::VertexArray,
     frame: glow::Texture,
     /// a copy of the last picture Direct3D showed (`hold`), and the framebuffers that copy it
@@ -39,10 +37,6 @@ pub struct Gl {
     pub margin: f32,
     /// the frame display's texture, made when it is first shown
     stats: Option<glow::Texture>,
-    /// the swap interval in effect (0: no vsync)
-    vsync: u32,
-    /// after the last swap, with a picture kept ready (`set_queue`)
-    swapped: Option<glow::Fence>,
 }
 
 /// With vsync a finished picture may wait in the driver while the one before is shown.
@@ -69,7 +63,7 @@ pub fn set_vsync(on: bool) {
     VSYNC.store(on as u32, std::sync::atomic::Ordering::Relaxed);
 }
 
-pub fn compile(gl: &glow::Context, vs: &str, fs: &str) -> glow::Program {
+pub fn compile(gl: &Context, vs: &str, fs: &str) -> glow::Program {
     unsafe {
         let p = gl.create_program().expect("GL program");
         for (kind, src) in [(glow::VERTEX_SHADER, vs), (glow::FRAGMENT_SHADER, fs)] {
@@ -89,27 +83,8 @@ pub fn compile(gl: &glow::Context, vs: &str, fs: &str) -> glow::Program {
     }
 }
 
-/// glMultiDrawElementsBaseVertex (OpenGL 3.2; glow does not have it), 0: not found.
-static MULTI_DRAW: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-
-/// Draw several lists of triangles as one: of each its count of 16-bit indices, where they start in
-/// the buffer (bytes), and what is added to them.
-pub fn multi_draw(gl: &glow::Context, counts: &[i32], starts: &[usize], bases: &[i32]) {
-    type Draw = unsafe extern "system" fn(u32, *const i32, u32, *const usize, i32, *const i32);
-    let n = counts.len().min(starts.len()).min(bases.len());
-    match MULTI_DRAW.get() {
-        Some(&f) if f != 0 => unsafe {
-            let f: Draw = std::mem::transmute(f);
-            f(glow::TRIANGLES, counts.as_ptr(), glow::UNSIGNED_SHORT, starts.as_ptr(), n as i32, bases.as_ptr());
-        },
-        _ => (0..n).for_each(|k| unsafe {
-            gl.draw_elements_base_vertex(glow::TRIANGLES, counts[k], glow::UNSIGNED_SHORT, starts[k] as i32, bases[k]);
-        }),
-    }
-}
-
 /// A texture with nearest or linear filtering, clamped.
-pub fn texture(gl: &glow::Context, linear: bool) -> glow::Texture {
+pub fn texture(gl: &Context, linear: bool) -> glow::Texture {
     TOUCHED.store(true, std::sync::atomic::Ordering::Relaxed);
     unsafe {
         let t = gl.create_texture().expect("GL texture");
@@ -128,7 +103,7 @@ pub fn texture(gl: &glow::Context, linear: bool) -> glow::Texture {
 /// loading, the window drawn): `d3d` sets its state again then.
 pub static TOUCHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
-pub fn upload(gl: &glow::Context, t: glow::Texture, px: &[u32], w: u32, h: u32) {
+pub fn upload(gl: &Context, t: glow::Texture, px: &[u32], w: u32, h: u32) {
     TOUCHED.store(true, std::sync::atomic::Ordering::Relaxed);
     unsafe {
         gl.bind_texture(glow::TEXTURE_2D, Some(t));
@@ -190,12 +165,9 @@ impl Gl {
         let context = unsafe { display.create_context(&config, &attrs) }.expect("cannot create an OpenGL 3.3 context");
         let sattrs = win.build_surface_attributes(Default::default()).expect("surface attributes");
         let surface = unsafe { display.create_window_surface(&config, &sattrs) }.expect("cannot create the GL surface");
-        let context = context.make_current(&surface).expect("cannot make the GL context current");
-        // no vsync until `frame_limit` asks for it (`VSYNC`)
-        let _ = surface.set_swap_interval(&context, SwapInterval::DontWait);
-        let gl = unsafe { glow::Context::from_loader_function_cstr(|s| display.get_proc_address(s)) };
-        let _ = MULTI_DRAW.set(display.get_proc_address(c"glMultiDrawElementsBaseVertex") as usize);
+        let gl = Context::new(context, surface);
         let blit = compile(&gl, BLIT_VS, BLIT_FS);
+        let u = ["rect", "tex", "words", "flip", "gamma"].map(|n| unsafe { gl.get_uniform_location(blit, n) });
         let vao = unsafe { gl.create_vertex_array() }.expect("GL vertex array");
         let frame = texture(&gl, false);
         upload(&gl, frame, &vec![0; 640 * 480], 640, 480);
@@ -205,9 +177,8 @@ impl Gl {
         let video = texture(&gl, true);
         let g = Gl {
             gl,
-            surface,
-            context,
             blit,
+            u,
             vao,
             frame,
             still,
@@ -219,8 +190,6 @@ impl Gl {
             shown: (frame, 640, 480, true, 1.0),
             margin: 0.0,
             stats: None,
-            vsync: 0,
-            swapped: None,
         };
         (win, g)
     }
@@ -230,25 +199,7 @@ impl Gl {
     /// settings menu, a resize), which showed it half drawn or cleared.
     pub fn hold(&mut self, tex: glow::Texture, w: u32, h: u32, margin: f32, gamma: f32) {
         TOUCHED.store(true, std::sync::atomic::Ordering::Relaxed);
-        let gl = &self.gl;
-        unsafe {
-            gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-            let tw = gl.get_tex_level_parameter_i32(glow::TEXTURE_2D, 0, glow::TEXTURE_WIDTH);
-            let th = gl.get_tex_level_parameter_i32(glow::TEXTURE_2D, 0, glow::TEXTURE_HEIGHT);
-            gl.bind_texture(glow::TEXTURE_2D, Some(self.still));
-            let sw = gl.get_tex_level_parameter_i32(glow::TEXTURE_2D, 0, glow::TEXTURE_WIDTH);
-            let sh = gl.get_tex_level_parameter_i32(glow::TEXTURE_2D, 0, glow::TEXTURE_HEIGHT);
-            if (sw, sh) != (tw, th) {
-                gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, tw, th, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
-            }
-            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.copy[0]));
-            gl.framebuffer_texture_2d(glow::READ_FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(tex), 0);
-            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.copy[1]));
-            gl.framebuffer_texture_2d(glow::DRAW_FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(self.still), 0);
-            gl.disable(glow::SCISSOR_TEST);
-            gl.blit_framebuffer(0, 0, tw, th, 0, 0, tw, th, glow::COLOR_BUFFER_BIT, glow::NEAREST);
-            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-        }
+        self.gl.hold(tex, self.still, self.copy);
         self.shown = (self.still, w, h, false, gamma);
         self.margin = margin;
     }
@@ -276,9 +227,7 @@ impl Gl {
     }
 
     pub fn resize(&self, w: u32, h: u32) {
-        if let (Some(w), Some(h)) = (NonZeroU32::new(w), NonZeroU32::new(h)) {
-            self.surface.resize(&self.context, w, h);
-        }
+        self.gl.resize(w, h);
     }
 
     /// Draw the shown picture and the overlay into the window (w x h), letterboxed; with `shot`,
@@ -304,15 +253,15 @@ impl Gl {
             gl.use_program(Some(self.blit));
             gl.bind_vertex_array(Some(self.vao));
             gl.active_texture(glow::TEXTURE0);
-            let u = |n: &str| gl.get_uniform_location(self.blit, n);
-            gl.uniform_4_f32(u("rect").as_ref(), x0 as f32, y1 as f32, x1 as f32, y0 as f32);
-            gl.uniform_1_i32(u("tex").as_ref(), 0);
+            let [rect, tex_at, words_at, flip, gamma_at] = &self.u;
+            gl.uniform_4_f32(rect.as_ref(), x0 as f32, y1 as f32, x1 as f32, y0 as f32);
+            gl.uniform_1_i32(tex_at.as_ref(), 0);
             gl.disable(glow::BLEND);
             gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-            gl.uniform_1_i32(u("words").as_ref(), words as i32);
+            gl.uniform_1_i32(words_at.as_ref(), words as i32);
             // rendered scenes have their first row at the bottom, uploaded frames at the top
-            gl.uniform_1_i32(u("flip").as_ref(), !words as i32);
-            gl.uniform_1_f32(u("gamma").as_ref(), gamma);
+            gl.uniform_1_i32(flip.as_ref(), !words as i32);
+            gl.uniform_1_f32(gamma_at.as_ref(), gamma);
             gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
             // videos and dialogs stay 4:3 over a wide picture
             let (sx, sw) = super::window::overlay_span(fw, fh);
@@ -321,21 +270,21 @@ impl Gl {
                 let (vx, vy, vw, vh) = (vx as f64, vy as f64, vw as f64, vh as f64);
                 let (ax, bx) = (ox0 + (ox1 - ox0) * vx, ox0 + (ox1 - ox0) * (vx + vw));
                 let (ay, by) = (y0 + (y1 - y0) * vy, y0 + (y1 - y0) * (vy + vh));
-                gl.uniform_4_f32(u("rect").as_ref(), ax as f32, by as f32, bx as f32, ay as f32);
+                gl.uniform_4_f32(rect.as_ref(), ax as f32, by as f32, bx as f32, ay as f32);
                 gl.bind_texture(glow::TEXTURE_2D, Some(self.video));
-                gl.uniform_1_i32(u("words").as_ref(), 1);
-                gl.uniform_1_i32(u("flip").as_ref(), 0);
-                gl.uniform_1_f32(u("gamma").as_ref(), 1.0);
+                gl.uniform_1_i32(words_at.as_ref(), 1);
+                gl.uniform_1_i32(flip.as_ref(), 0);
+                gl.uniform_1_f32(gamma_at.as_ref(), 1.0);
                 gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
             }
             if self.has_overlay {
-                gl.uniform_4_f32(u("rect").as_ref(), ox0 as f32, y1 as f32, ox1 as f32, y0 as f32);
+                gl.uniform_4_f32(rect.as_ref(), ox0 as f32, y1 as f32, ox1 as f32, y0 as f32);
                 gl.enable(glow::BLEND);
                 gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
                 gl.bind_texture(glow::TEXTURE_2D, Some(self.overlay));
-                gl.uniform_1_i32(u("words").as_ref(), 1);
-                gl.uniform_1_i32(u("flip").as_ref(), 0);
-                gl.uniform_1_f32(u("gamma").as_ref(), 1.0);
+                gl.uniform_1_i32(words_at.as_ref(), 1);
+                gl.uniform_1_i32(flip.as_ref(), 0);
+                gl.uniform_1_f32(gamma_at.as_ref(), 1.0);
                 gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
                 gl.disable(glow::BLEND);
             }
@@ -363,31 +312,7 @@ impl Gl {
         if super::stats::on() {
             self.draw_stats(w, h);
         }
-        let vsync = VSYNC.load(std::sync::atomic::Ordering::Relaxed);
-        if vsync != self.vsync {
-            self.vsync = vsync;
-            let interval = match NonZeroU32::new(vsync) {
-                Some(n) => SwapInterval::Wait(n),
-                None => SwapInterval::DontWait,
-            };
-            let _ = self.surface.set_swap_interval(&self.context, interval);
-        }
-        // one picture ready ahead of the screen and no more: the swap before this one is done
-        if let Some(f) = self.swapped.take() {
-            unsafe {
-                self.gl.client_wait_sync(f, glow::SYNC_FLUSH_COMMANDS_BIT, 100_000_000);
-                self.gl.delete_sync(f);
-            }
-        }
-        super::frame_limit::before_swap();
-        let _ = self.surface.swap_buffers(&self.context);
-        if vsync != 0 {
-            if queue() {
-                self.swapped = unsafe { self.gl.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0) }.ok();
-            } else {
-                unsafe { self.gl.finish() };
-            }
-        }
+        self.gl.swap(VSYNC.load(std::sync::atomic::Ordering::Relaxed), queue(), super::frame_limit::paced());
         out
     }
 
@@ -402,18 +327,18 @@ impl Gl {
         let (x0, y0) = (-1.0 + 2.0 * 8.0 / w as f32, 1.0 - 2.0 * 8.0 / h as f32);
         let (x1, y1) = (x0 + 2.0 * super::stats::W as f32 * scale / w as f32, y0 - 2.0 * super::stats::H as f32 * scale / h as f32);
         unsafe {
-            let u = |n: &str| gl.get_uniform_location(self.blit, n);
+            let [rect, tex_at, words_at, flip, gamma_at] = &self.u;
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             gl.viewport(0, 0, w as i32, h as i32);
             gl.use_program(Some(self.blit));
             gl.bind_vertex_array(Some(self.vao));
             gl.active_texture(glow::TEXTURE0);
             gl.color_mask(true, true, true, false);
-            gl.uniform_4_f32(u("rect").as_ref(), x0, y1, x1, y0);
-            gl.uniform_1_i32(u("tex").as_ref(), 0);
-            gl.uniform_1_i32(u("words").as_ref(), 1);
-            gl.uniform_1_i32(u("flip").as_ref(), 0);
-            gl.uniform_1_f32(u("gamma").as_ref(), 1.0);
+            gl.uniform_4_f32(rect.as_ref(), x0, y1, x1, y0);
+            gl.uniform_1_i32(tex_at.as_ref(), 0);
+            gl.uniform_1_i32(words_at.as_ref(), 1);
+            gl.uniform_1_i32(flip.as_ref(), 0);
+            gl.uniform_1_f32(gamma_at.as_ref(), 1.0);
             gl.enable(glow::BLEND);
             gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
             gl.bind_texture(glow::TEXTURE_2D, Some(t));

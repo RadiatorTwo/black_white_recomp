@@ -430,6 +430,19 @@ Speed (2026-12-21; the world at 800x600, VSync off, Max FPS unlimited: ~69 -> ~1
   that do nothing (blend factors without blending) do not part draws. Device draws, models and
   land each have a queue, only one of them waits. The land's blocks are one
   glMultiDrawElementsBaseVertex, the base telling the shader the block's row of data.
+- OpenGL on a thread of its own (2026-12-22, `platform/gl_thread.rs`): the main thread only writes
+  the calls down (`Context`, glow's names for what we use, the data copied), the GL thread does them.
+  A new GL call goes into its lists (`plain`, `uniform`, `list`, `asks`). What asks GL for something
+  waits for everything before it: in a picture of the world nothing may ask ("questions" in the
+  report must be 0; a value that never changes is asked once). With vsync or a limit the main thread
+  waits before the swap's turn and until it is done, so `frame_limit` paces as before; without, it
+  is at most a picture ahead. `platform::quit` stops the thread first. `BW_GL_THREAD=0`: on the
+  main thread (the default where it is not Windows, not tried there).
+- Indirect calls (`Lifter::lookup`) read the target from `rt::DIRECT` (address / 16) in the
+  generated code; `rt_lookup` is only for the DLLs, imports and addresses not a multiple of 16.
+- `swprintf` (`crt.rs`, both games) is ours: the texts over the villagers are made anew every
+  picture. Only %s %c %d %i %u %.0f %%, the rest goes to the original. `BW_SWPRINTF=check` runs both
+  and prints what differs (118,000 calls: nothing), `=cpu` the original.
 - Something outside may limit the pictures (RivaTuner's RTSSHooks64.dll on this machine: 120 a
   second, the wait shows in Flip): compare by the report's "ms of the game's main thread a
   picture", which leaves the waits in Flip out.

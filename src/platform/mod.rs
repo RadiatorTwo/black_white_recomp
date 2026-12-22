@@ -23,6 +23,7 @@ pub mod fps;
 pub mod frame_limit;
 pub mod gdi32;
 pub mod gl;
+mod gl_thread;
 pub mod kernel32;
 pub mod land;
 pub mod lionhead;
@@ -780,6 +781,7 @@ fn catch_faults() {}
 /// End the program, with everything written that the game wrote to its files.
 pub fn quit(code: i32) -> ! {
     file::flush_at_exit();
+    gl_thread::stop();
     std::process::exit(code)
 }
 
@@ -978,6 +980,7 @@ pub fn hooks(title: Title) -> &'static [(u32, rt::Hook)] {
             (models::PLACED, models::placed),
             (shadows::FILL, shadows::fill),
             (shadows::FINISH, shadows::finish),
+            (crt::SWPRINTF, crt::swprintf),
         ],
         // It puts code of its own before CreateFileA and GetFileAttributesA that looks in the
         // main game's folder for files missing in the add-on's: hand-written (returns with
@@ -991,6 +994,7 @@ pub fn hooks(title: Title) -> &'static [(u32, rt::Hook)] {
             (models::PLACED_ISLE, models::placed),
             (shadows::FILL_ISLE, shadows::fill),
             (shadows::FINISH_ISLE, shadows::finish),
+            (crt::SWPRINTF_ISLE, crt::swprintf),
             (0x8c_d0d0, just_return),
             (0x1011_f5b0, just_return),
             (0x1062_2220, just_return),

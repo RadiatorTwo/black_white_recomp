@@ -265,6 +265,8 @@ pub struct Dispatch {
     pub dense_base: u32,
     /// `table`'s first function beyond `dense` (a DLL's)
     pub far: usize,
+    /// the functions from `far` on at multiples of 16, by (address - the first one's) / 16
+    pub far_direct: Vec<usize>,
     pub foreign_stub: usize,
     pub enter: extern "C" fn(*mut Cpu, *const u8),
     /// hooked functions (sorted): the host function and the recompiled original
@@ -276,6 +278,13 @@ pub struct Dispatch {
 pub type Hook = fn(&mut Cpu);
 
 pub static DISPATCH: OnceLock<Dispatch> = OnceLock::new();
+
+/// The functions of the program itself (below 16 MB) at multiples of 16, as nearly all are, by
+/// address / 16 (0: none): generated code reads its indirect calls' targets here
+/// (`Lifter::lookup`), without a call to `rt_lookup` (3-4% of the world's time in B&W).
+pub static DIRECT: [std::sync::atomic::AtomicUsize; DIRECT_LEN] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; DIRECT_LEN];
+pub const DIRECT_LEN: usize = 1 << 20;
 
 fn die(msg: String) -> ! {
     eprintln!("{msg}");
@@ -300,6 +309,21 @@ impl Dispatch {
         }
         (d, base)
     }
+
+    /// `far_direct` for the (sorted) functions beyond `dense`.
+    pub fn far_direct(far: &[(u32, usize)]) -> Vec<usize> {
+        let (Some(first), Some(last)) = (far.first(), far.last()) else {
+            return Vec::new();
+        };
+        let base = first.0 & !15;
+        let mut d = vec![0; ((last.0 - base) >> 4).min(1 << 21) as usize + 1];
+        for &(a, p) in far {
+            if let Some(e) = d.get_mut((a - base).rotate_right(4) as usize) {
+                *e = p;
+            }
+        }
+        d
+    }
 }
 
 /// The function to run for a guest address: a recompiled function, or the foreign stub,
@@ -317,6 +341,10 @@ pub extern "C" fn rt_lookup(cpu: *mut Cpu, addr: u32) -> *const u8 {
     let found = if far.first().is_none_or(|f| addr < f.0) || far.last().is_some_and(|l| addr > l.0)
     {
         Err(0)
+    } else if let Some(&p) = d.far_direct.get(addr.wrapping_sub(far[0].0 & !15).rotate_right(4) as usize)
+        && p != 0
+    {
+        return p as *const u8;
     } else {
         far.binary_search_by_key(&addr, |e| e.0)
     };

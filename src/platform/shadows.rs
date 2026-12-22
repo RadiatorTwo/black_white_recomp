@@ -14,7 +14,7 @@ use super::land::at;
 use super::{guest_call, mem, title};
 use crate::game::Title;
 use crate::rt::{Cpu, EAX, ECX, EDX, ESP, call_original};
-use glow::HasContext;
+use super::gl_thread::Context;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -288,7 +288,7 @@ fn bytes_of<T: Copy>(v: &[T]) -> &[u8] {
 }
 
 impl Shadows {
-    pub fn new(gl: &glow::Context) -> Shadows {
+    pub fn new(gl: &Context) -> Shadows {
         let (fill, texels) = (super::gl::compile(gl, FILL_VS, FILL_FS), super::gl::compile(gl, TEXELS_VS, TEXELS_FS));
         let mask = super::gl::texture(gl, false);
         super::gl::upload(gl, mask, &vec![0; (MASK.0 * MASK.1) as usize], MASK.0 as u32, MASK.1 as u32);
@@ -321,7 +321,7 @@ impl Shadows {
     /// Draw the outline of the pixels at `whose` into `tex` (32x32, RGBA); `rgba`: a texel's colour,
     /// `edge`: the texel around it. GL is left with another framebuffer, program and texture (unit 0),
     /// without scissor, blending, depth test and culling.
-    pub fn draw(&self, gl: &glow::Context, tex: glow::Texture, whose: u32, edge: u16, rgba: impl Fn(u16) -> [f32; 4]) {
+    pub fn draw(&self, gl: &Context, tex: glow::Texture, whose: u32, edge: u16, rgba: impl Fn(u16) -> [f32; 4]) {
         MADE.with_borrow(|made| {
             let none = Outline::default();
             let o = made.get(&whose).unwrap_or(&none);

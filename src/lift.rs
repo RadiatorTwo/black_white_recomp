@@ -47,6 +47,8 @@ pub struct Refs {
     /// the address of `rt::POLL`, a symbol (not a constant: the code is cached, and the
     /// program's statics move from run to run)
     pub poll: GlobalValue,
+    /// the address of `rt::DIRECT`
+    pub direct: GlobalValue,
     pub guest_sig: SigRef,
 }
 
@@ -799,12 +801,38 @@ impl<'a, 'f> Lifter<'a, 'f> {
             let f = self.guest_fn(t);
             self.b.ins().return_call(f, &[self.cpu]);
         } else {
-            let call = self.b.ins().call(self.refs.lookup, &[self.cpu, tgt]);
-            let fp = self.b.inst_results(call)[0];
+            let fp = self.lookup(tgt);
             self.b
                 .ins()
                 .return_call_indirect(self.refs.guest_sig, fp, &[self.cpu]);
         }
+    }
+
+    /// The machine code for the guest address `tgt`: from `rt::DIRECT` here, `rt_lookup` for what
+    /// is not in it.
+    fn lookup(&mut self, tgt: Value) -> Value {
+        let ptr = self.cfg.pointer_type();
+        let (near, slow, on) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+        self.b.append_block_param(on, ptr);
+        self.b.set_cold_block(slow);
+        // an address not a multiple of 16 has its low bits on top now: beyond the table
+        let k = self.b.ins().rotr_imm_u(tgt, 4);
+        let len = self.iconst(I32, crate::rt::DIRECT_LEN as i64);
+        let within = self.b.ins().icmp(IntCC::UnsignedLessThan, k, len);
+        self.b.ins().brif(within, near, &[], slow, &[]);
+        self.b.switch_to_block(near);
+        let at = self.b.ins().symbol_value(ptr, self.refs.direct);
+        let k = self.b.ins().uextend(ptr, k);
+        let k = self.b.ins().ishl_imm_u(k, 3);
+        let at = self.b.ins().iadd(at, k);
+        let p = self.b.ins().load(ptr, mf(), at, 0);
+        self.b.ins().brif(p, on, &[p.into()], slow, &[]);
+        self.b.switch_to_block(slow);
+        let call = self.b.ins().call(self.refs.lookup, &[self.cpu, tgt]);
+        let p = self.b.inst_results(call)[0];
+        self.b.ins().jump(on, &[p.into()]);
+        self.b.switch_to_block(on);
+        self.b.block_params(on)[0]
     }
 
     /// The block that continues at `tgt`: the instruction's own block inside the function,
@@ -1003,8 +1031,7 @@ impl<'a, 'f> Lifter<'a, 'f> {
             let f = self.guest_fn(t);
             self.b.ins().call(f, &[self.cpu]);
         } else {
-            let call = self.b.ins().call(self.refs.lookup, &[self.cpu, tgt]);
-            let fp = self.b.inst_results(call)[0];
+            let fp = self.lookup(tgt);
             self.b
                 .ins()
                 .call_indirect(self.refs.guest_sig, fp, &[self.cpu]);

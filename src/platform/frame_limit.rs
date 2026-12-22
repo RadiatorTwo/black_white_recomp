@@ -114,6 +114,12 @@ pub fn min_period() -> Duration {
     }
 }
 
+/// Whether each picture has a turn (vsync, a limit): shown before the next one is begun
+/// (`gl_thread::Context::swap`).
+pub fn paced() -> bool {
+    vsync() || !min_period().is_zero()
+}
+
 /// The time between two pictures on a display with a refresh `every`: the limit's (`limit`, zero
 /// unlimited). In whole refreshes while that keeps near the limit (75 on 144 Hz: 72); else its own
 /// time, each picture at the refresh next to its turn (always whole, 144 on 240 Hz was 120).
