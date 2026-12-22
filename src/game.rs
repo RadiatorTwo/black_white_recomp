@@ -93,6 +93,9 @@ impl Game {
             if dll.base != base {
                 dll.rebase(base);
             }
+            if name == "LHaudiodllR.dll" && crate::platform::lionhead::shorten_fades(&mut dll) == 0 {
+                eprintln!("warning: LHaudiodllR.dll is not a known one: sounds started again stop the game for 20 ms");
+            }
             dlls.push(dll);
         }
         let parts: Vec<&Image> = std::iter::once(&exe).chain(&dlls).collect();

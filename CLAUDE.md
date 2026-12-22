@@ -429,7 +429,12 @@ Speed (2026-12-21; the world at 800x600, VSync off, Max FPS unlimited: ~69 -> ~1
   open twice, once for writing, has no buffer. Critical sections live in the guest's
   CRITICAL_SECTION, protected by the turn alone; one that is taken gives up the turn and waits.
   `BW_TRACE_FILES=1` logs each file's calls, bytes and time when it is closed, `BW_HITCH=<ms>`
-  every picture that took longer.
+  every picture that took longer; with `BW_SAMPLE=deep,tree` also what each of them did. Count its
+  samples (~0.65 a ms), not its ms: few samples in a long picture mean that the machine was busy
+  (another program, the other game running beside it), not the game.
+- LHaudiodllR fades a sound started again while it plays and lets the main thread sleep for it,
+  20 ms in the original: `lionhead::shorten_fades` makes both 5 (three places, found by their
+  code, both versions of the DLL).
 - Flag analysis (`flag_liveness`): an instruction that may leave the flags alone must also count
   as reading them: shifts by 0, `repe cmps`/`repne scas` with ecx 0 (Creature Isle crashed in the
   world at 0x68b1bb). To find such a fault: `BW_FLAGS_ALL=1`, `BW_NO_INLINE=1` (delete

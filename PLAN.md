@@ -2,6 +2,12 @@
 
 ## Done
 
+- 2026-12-22: Worst frame times. Creature Isle, while a temple grows (3 s on entering the world):
+  pictures of 65-77 ms five times a second -> ~22 ms (paths are no longer looked up folder by
+  folder on Windows). Main game: sounds started again stopped the main thread for 20 ms
+  (pictures of 25-39 ms) -> 5 ms (`lionhead::shorten_fades`). The profiler lists what each long
+  picture did (`BW_HITCH` with `BW_SAMPLE`). Open: by ear, that such sounds do not click.
+
 - 2026-12-22: Saving and loading without the long hitch: a save in the world 723 -> 138 ms (a
   second pair 1041 -> 154), the main menu after 2.7 s instead of 5.7 s. The game's files have a
   buffer (`platform/file.rs`), critical sections cost no lock of ours (`platform/cs.rs`).
@@ -148,8 +154,9 @@ may remain.
    extent on the CPU, only the filling, ~230, could go to the GPU); water and coast 0x877210 ~100
    (Creature Isle ~245); 0x840530 ~115; environment map 0x852c40 ~160 with its callers; the names
    over villagers ~190 (sprintf each picture, 0x51b510); `rt_lookup` ~100 (Creature Isle ~190).
-   Then: worst frame times (`BW_HITCH=30`: Creature Isle ~50 ms every 200 ms for 3 s on entering
-   the world; the rest of a save, ~140 ms, is the game's own code byte by byte).
+   Worst frame times: what is left is spread out (15-20 ms at 800x600: the game's own turn five
+   times a second, zooming out with its new textures and detail levels); the rest of a save,
+   ~140 ms, is the game's own code byte by byte.
    Unused since the land has its own queue: `own_draw`, `own_program`, `ONE_TEXTURE` in `d3d.rs`;
    also the front-end recording (`RECORD_MENU`).
 1. Keep playing further into the game (later lands, saving and loading, miracles, the

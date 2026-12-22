@@ -112,9 +112,11 @@ fn hitch() {
     let now = Instant::now();
     if let Some(t) = LAST.lock().unwrap().replace(now) {
         let ms = (now - t).as_secs_f32() * 1e3;
-        if ms > least {
+        let long = ms > least;
+        if long {
             log!("hitch: {ms:.1} ms at {} ms", ms_since_start());
         }
+        super::sample::picture(long.then_some(ms));
     }
 }
 

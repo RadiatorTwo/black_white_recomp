@@ -5,6 +5,7 @@
 //! the top of the list is logged every 2 s.
 //! `BW_SAMPLE=tree` adds the tree of the guest functions' calls, each with all it calls: which
 //! part of the game the time goes to.
+//! With `BW_HITCH=<ms>` (`stats.rs`) each picture that took longer gets a list of its own.
 
 use super::log;
 use std::collections::HashMap;
@@ -21,6 +22,18 @@ pub static FLIPS: AtomicUsize = AtomicUsize::new(0);
 /// Direct3D draw calls and the GL draws made of them, for the log.
 pub static DRAWS: AtomicUsize = AtomicUsize::new(0);
 pub static BATCHES: AtomicUsize = AtomicUsize::new(0);
+
+/// Pictures shown so far, and the last one that took longer than `BW_HITCH`: its number and ms.
+static PICTURE: AtomicUsize = AtomicUsize::new(0);
+static LONG: std::sync::Mutex<(usize, f32)> = std::sync::Mutex::new((usize::MAX, 0.0));
+
+/// A picture is shown (`stats.rs`); `long`: its time, if it was a long one.
+pub fn picture(long: Option<f32>) {
+    if let Some(ms) = long {
+        *LONG.lock().unwrap() = (PICTURE.load(Ordering::Relaxed), ms);
+    }
+    PICTURE.fetch_add(1, Ordering::Relaxed);
+}
 
 #[cfg(windows)]
 pub fn start() {
@@ -68,6 +81,8 @@ pub fn start() {
         let mut stack_copy: Vec<usize> = Vec::with_capacity(1 << 16);
         let mut total = 0u32;
         let mut failed = 0u32;
+        // the picture being made: its number, its samples and their tree
+        let (mut at, mut own, mut own_tree) = (0usize, HashMap::<String, u32>::new(), Tree::default());
         loop {
             std::thread::sleep(std::time::Duration::from_millis(1));
             // GetThreadContext wants the CONTEXT 16-byte aligned (else error 998)
@@ -101,11 +116,29 @@ pub fn start() {
                 (ctx.Rip as usize, imp)
             };
             let stack = ctx.Rsp as usize;
+            let now = PICTURE.load(Ordering::Relaxed);
+            if now != at {
+                let (long, ms) = *LONG.lock().unwrap();
+                if long == at {
+                    let n: u32 = own.values().sum();
+                    let mut v: Vec<_> = own.iter().collect();
+                    v.sort_by_key(|e| std::cmp::Reverse(*e.1));
+                    log!("hitch: picture {at}, {ms:.1} ms, {n} samples");
+                    for (k, n) in v.iter().take(8) {
+                        log!("hitch: {n:4} {k}");
+                    }
+                    own_tree.log("hitch", 0, n, 12);
+                }
+                at = now;
+                own.clear();
+                own_tree = Tree::default();
+            }
             if by_tree() {
                 let guest = |a: usize| (lo..hi).contains(&a).then(|| fns[fns.partition_point(|f| f.0 <= a).saturating_sub(1)].1);
                 let mut path = frames(&stack_copy, stack, &guest);
                 path.extend(guest(rip.0));
                 tree.add(&path);
+                own_tree.add(&path);
             }
             let deep = deep();
             let key = if rip.1 != 0 && deep {
@@ -131,6 +164,7 @@ pub fn start() {
             } else {
                 format!("host other {}", outside(rip.0, stack))
             };
+            *own.entry(key.clone()).or_default() += 1;
             *counts.entry(key).or_default() += 1;
             total += 1;
             if t.elapsed().as_secs() >= 2 {
@@ -169,7 +203,7 @@ pub fn start() {
                     log!("sample: {:5.1}% {k}", 100.0 * *n as f64 / total as f64);
                 }
                 if by_tree() {
-                    std::mem::take(&mut tree).log(0, total);
+                    std::mem::take(&mut tree).log("sample", 0, total, 100);
                 }
                 total = 0;
                 t = std::time::Instant::now();
@@ -224,13 +258,13 @@ impl Tree {
         }
     }
 
-    /// Log all with at least a hundredth of the samples.
-    fn log(&self, depth: usize, total: u32) {
-        let mut v: Vec<_> = self.calls.iter().filter(|c| c.1.n * 100 >= total).collect();
+    /// Log all with at least one of `part` samples.
+    fn log(&self, what: &str, depth: usize, total: u32, part: u32) {
+        let mut v: Vec<_> = self.calls.iter().filter(|c| c.1.n * part >= total).collect();
         v.sort_by_key(|c| std::cmp::Reverse(c.1.n));
         for (g, t) in v {
-            log!("sample: tree {:5.1}% {:depth$}{}", 100.0 * t.n as f64 / total as f64, "", crate::image::named(*g));
-            t.log(depth + 1, total);
+            log!("{what}: tree {:5.1}% {:depth$}{}", 100.0 * t.n as f64 / total as f64, "", crate::image::named(*g));
+            t.log(what, depth + 1, total, part);
         }
     }
 }

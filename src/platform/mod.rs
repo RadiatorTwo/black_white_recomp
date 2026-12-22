@@ -881,6 +881,12 @@ pub fn host_path(guest: &str) -> PathBuf {
             }
             continue;
         }
+        // Windows' file system takes any case. Reading every folder of every path took ~40 ms of a
+        // picture while a temple grows (its parts are looked for again five times a second).
+        if cfg!(windows) || p.join(part).exists() {
+            p.push(part);
+            continue;
+        }
         let found = std::fs::read_dir(&p)
             .ok()
             .and_then(|d| d.flatten().map(|e| e.file_name()).find(|n| n.to_string_lossy().eq_ignore_ascii_case(part)));
