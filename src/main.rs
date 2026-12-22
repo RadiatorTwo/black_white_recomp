@@ -117,11 +117,12 @@ fn run() -> u32 {
 
 /// The start window's bar over the whole start: finding and decoding the functions take about
 /// the first 16 %, lifting the next 22 %, compiling most of the rest (measured on first starts:
-/// about 3.5, 5 and 8 to 19 s).
+/// about 3.5, 5 and 8 to 19 s). Only compiling counts the functions: lifting goes through
+/// the same ones before, and a count in both looked as if it started again.
 fn compile_progress(step: jit::Step, done: usize, total: usize) {
     let part = done as f32 / total.max(1) as f32;
     let (text, fill) = match step {
-        jit::Step::Lift => (format!("Translating the game's code... {done} of {total} functions"), 0.16 + 0.22 * part),
+        jit::Step::Lift => ("Translating the game's code...".to_string(), 0.16 + 0.22 * part),
         jit::Step::Compile => (format!("Compiling the game's code... {done} of {total} functions"), 0.38 + 0.59 * part),
         jit::Step::Link => ("Linking the compiled code...".to_string(), 0.97),
     };
