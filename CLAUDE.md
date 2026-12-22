@@ -411,6 +411,15 @@ Speed (2026-12-21; the world at 800x600, VSync off, Max FPS unlimited: ~69 -> ~1
   run (the way to compare speed and, with `BW_SHOT=..{t}.png`, pictures). Same scene: village
   ~130 -> ~175 fps, coast ~173 -> ~268; same pictures but for the outermost border (there the
   game's clipping rounds).
+- The torches burn steadily (2026-12-22, `land::steady_torches`, both games): the game itself shakes
+  every torch at random every 30 ms (0x823460; list 0xeb99b8: its light on the ground by up to half
+  a unit, its glow's size), 33 flickers a second at night, which the user took for a fault (the
+  hand's light, the same function 0x8229b0, does not shake): the random ranges are 0 now. And its
+  threshold against the night took an already brightened colour (0xeddd09 instead of 0xfa26a5): a
+  hard edge around each light. The block 0xe9b6e0 is only the template for the land beyond the map;
+  the colour table 0xedd90c is halved while the reflection is drawn (0x7ff4f0). To see flicker:
+  every picture of a small area at full speed (a read-back of the whole picture slows the game to
+  60 a second), the saved game of the user's own view.
 - The models on the GPU (`platform/models.rs`, both games): the functions 0x856d40, 0x84ba90,
   0x85ab10 and 0x859530 (corners with offsets: houses on uneven land) are led past their loops;
   corners and each mesh's data (matrix, light, texture slot, alpha) are fetched by the shader.

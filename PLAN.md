@@ -2,6 +2,10 @@
 
 ## Done
 
+- 2026-12-22: The torches at night no longer flicker (the game shook their light at random every
+  30 ms, and its edge was hard; `land::steady_torches`, both games). Main game, the village at
+  night, still camera: a spot of the ground stepped 18 times a second, now 0. Creature Isle: same
+  code changed, not seen at night.
 - 2026-12-22: OpenGL on a thread of its own (`platform/gl_thread.rs`), indirect calls without a
   call to `rt_lookup` (`rt::DIRECT`), `swprintf` in Rust (`crt.rs`). Same saved games, both programs
   at once, 800x600, no VSync, unlimited: main game 258 -> 405 fps (main thread 3.61 -> 2.43 ms a

@@ -143,6 +143,37 @@ pub fn patch(img: &mut Image, title: Title) -> bool {
     true
 }
 
+/// The torches' light burning as steadily as the hand's; false if the code there is not the one we
+/// know. The game shakes them: every 30 ms (0x823460) it moves each torch's light on the ground by
+/// up to half a unit and changes its glow's size by up to 0.1 of 3, at random, so every light in a
+/// village flickered 33 times a second. The random ranges are 0 now (the numbers are still drawn:
+/// the game's other random events stay as they were).
+///
+/// And the light's edge: a corner takes the torch's step (0..47) only where that is brighter than
+/// the night (0x8229b0). The colour table (0x869850) has the night's colour at step
+/// `green * 48 / 256` of the night's colour, but the comparison takes the green from the table's
+/// last entry, which is already brightened (by 255/200): 16 instead of 12, a hard edge of four
+/// steps. It reads the night's colour itself now.
+pub fn steady_torches(img: &mut Image, title: Title) -> bool {
+    // the first push of a range, the comparison, the green of the table's last entry, the green
+    // of the night's colour
+    let (shake, code, table, night) = match title {
+        Title::BlackWhite => (0x82_34ebu32, 0x82_2b15u32, 0xed_dd09u32, 0xfa_26a5u32),
+        Title::CreatureIsle => (0x84_06ab, 0x83_fcd5, 0xf6_2689, 0x102_710d),
+    };
+    let push = |v: f32| [&[0x68], &v.to_le_bytes()[..]].concat();
+    let ranges = [(0, 0.5), (5, -0.5), (28, 0.5), (36, -0.5), (49, 0.1), (54, -0.1)];
+    let load = |from: u32| [&[0xa0], &from.to_le_bytes()[..]].concat(); // mov al, [from]
+    if img.read(code, 5) != Some(load(table)) || ranges.iter().any(|(o, v)| img.read(shake + o, 5) != Some(push(*v))) {
+        return false;
+    }
+    for (o, _) in ranges {
+        img.write(shake + o, &push(0.0));
+    }
+    img.write(code, &load(night));
+    true
+}
+
 /// Whether the blocks are drawn here. `BW_LAND=cpu`: by the game's own loops; `alt`: by turns,
 /// changing with every report of `BW_SAMPLE` (to compare the two in one run).
 static ON: AtomicBool = AtomicBool::new(true);

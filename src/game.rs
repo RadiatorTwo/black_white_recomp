@@ -82,6 +82,9 @@ impl Game {
         if !crate::platform::land::patch(&mut exe, title) {
             eprintln!("warning: the landscape's code is not the known one: it stays on the CPU");
         }
+        if !crate::platform::land::steady_torches(&mut exe, title) {
+            eprintln!("warning: the torches' code is not the known one: their light on the ground flickers");
+        }
         // and the models
         if !crate::platform::models::patch(&mut exe, title) {
             eprintln!("warning: the models' code is not the known one: they stay on the CPU");
