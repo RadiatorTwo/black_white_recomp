@@ -462,6 +462,17 @@ Speed (2026-12-21; the world at 800x600, VSync off, Max FPS unlimited: ~69 -> ~1
   run (the way to compare speed and, with `BW_SHOT=..{t}.png`, pictures). Same scene: village
   ~130 -> ~175 fps, coast ~173 -> ~268; same pictures but for the outermost border (there the
   game's clipping rounds).
+- Effects that stood still at a high frame rate (2026-12-23, `timestep.rs`, both games): the game
+  adds a part of the picture's milliseconds (0xea9ec0) to a whole number and cuts off the fraction:
+  the houses' smoke (`ms * 0.255`, 0 above 255 fps), a mist, particles, and the snow on objects and
+  fields (`ms / 16`, 0 above 62 fps). A part of 1, another one each picture, is added before. The
+  other ~40 uses of `_ftol` near that time were looked through: they add up floats. Houses do not
+  smoke all the time, the same seconds at any rate; measure the puffs' ages in the guest's memory
+  (object of 0x7f8b60: ten ages at +20h, 255 a second), not pictures.
+- The camera for tests (2026-12-23, `camera.rs`, both games): F11 adds its place and the point it
+  looks at to `camera.txt` in the main game's folder; `BW_INPUT="90000:camera"` goes to the last one,
+  `camera@2` to the second, `camera@x,y,z,x,y,z` anywhere. Take saved places: one inside a mountain
+  hung the game.
 - The torches burn steadily (2026-12-22, `land::steady_torches`, both games): the game itself shakes
   every torch at random every 30 ms (0x823460; list 0xeb99b8: its light on the ground by up to half
   a unit, its glow's size), 33 flickers a second at night, which the user took for a fault (the

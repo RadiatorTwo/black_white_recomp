@@ -7,6 +7,7 @@
 //! puts its result in eax and removes the return address and (stdcall) arguments.
 
 pub mod advapi32;
+pub mod camera;
 pub mod cdaudio;
 pub mod crt;
 mod cs;
@@ -35,6 +36,7 @@ pub mod sample;
 pub mod shadows;
 pub mod small;
 pub mod stats;
+pub mod timestep;
 pub mod user32;
 pub mod vblank;
 pub mod waveout;
@@ -980,6 +982,8 @@ pub fn hooks(title: Title) -> &'static [(u32, rt::Hook)] {
             (models::PLACED, models::placed),
             (shadows::FILL, shadows::fill),
             (shadows::FINISH, shadows::finish),
+            (timestep::STEP, timestep::step),
+            (timestep::MS, timestep::ms),
             (crt::SWPRINTF, crt::swprintf),
         ],
         // It puts code of its own before CreateFileA and GetFileAttributesA that looks in the
@@ -994,6 +998,8 @@ pub fn hooks(title: Title) -> &'static [(u32, rt::Hook)] {
             (models::PLACED_ISLE, models::placed),
             (shadows::FILL_ISLE, shadows::fill),
             (shadows::FINISH_ISLE, shadows::finish),
+            (timestep::STEP_ISLE, timestep::step),
+            (timestep::MS_ISLE, timestep::ms),
             (crt::SWPRINTF_ISLE, crt::swprintf),
             (0x8c_d0d0, just_return),
             (0x1011_f5b0, just_return),

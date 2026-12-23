@@ -276,7 +276,7 @@ fn poll(wait: Duration) {
                     }
                 }
             }
-            Input::Focus(true) | Input::Poke(..) => {}
+            Input::Focus(true) | Input::Poke(..) | Input::Camera(_) => {}
         }
     }
     let now = super::kernel32::ms_since_start();

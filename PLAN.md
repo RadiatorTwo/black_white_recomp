@@ -2,6 +2,12 @@
 
 ## Done
 
+- 2026-12-23: Smoke at a high frame rate: above 255 fps no house smoked (the puffs' age grew by
+  `ms * 0.255` cut to a whole number: 0). Also a mist, particles and the snow on objects and fields
+  (that one stood still above 62 fps). `timestep.rs`. Main game, village, ~640 fps: 4 steps in 3 s
+  before, 765 now, as meant; the houses smoke in the same seconds as at 120 fps. Creature Isle: runs,
+  its smoke not looked at; the snow in neither (no snow in the saved game).
+  F11 saves the camera's place, `BW_INPUT`'s `camera` goes there (`camera.rs`), for tests.
 - 2026-12-23: Anti-aliasing also for what the alpha test cuts out (leaves, fences): multisampling
   smoothed only the triangles' edges. The shader draws as many of a pixel's samples as lie inside
   the cut (`cut` in `d3d.rs`), with Anti-aliasing's 2x/4x/8x; blending and the

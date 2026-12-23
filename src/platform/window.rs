@@ -31,6 +31,8 @@ pub enum Input {
     Focus(bool),
     /// scripted only: a dword written to guest memory (address, value)
     Poke(u32, u32),
+    /// scripted only: the camera put there
+    Camera(super::camera::Goal),
 }
 
 struct App {
@@ -172,7 +174,8 @@ pub fn pump(wait: Duration) {
 /// `blur` / `focus` (the window loses or gets the focus), `poke@511fc0=1` (a dword written to
 /// guest memory, hex address and value),
 /// `text@Name` (typed characters, `_` a space), `screen@w,h` (the game's screen set up again
-/// at that size without a restart).
+/// at that size without a restart), `camera` (the place F11 saved last), `camera@2` (the second
+/// in `camera.txt`) or `camera@x,y,z,x,y,z` (place and point looked at).
 /// `BW_INPUT=@file.txt` reads the items from a file (as `BW_RECORD` writes them); `#`
 /// starts a comment to the end of the line.
 /// BW_INPUT's `screen@w,h`, done in `pump`: the window and the game's screen at that size, as
@@ -197,6 +200,7 @@ fn scripted(input: &mut VecDeque<Input>) {
         match script.pop_front().unwrap().1 {
             Input::Poke(0, v) => *TEST_SCREEN.lock().unwrap() = Some((v >> 16, v & 0xffff)),
             Input::Poke(a, v) => super::mem().wr32(a, v),
+            Input::Camera(p) => super::camera::go(p),
             i => input.push_back(i),
         }
     }
@@ -229,6 +233,11 @@ fn parse_script(text: &str) -> VecDeque<(u64, Input)> {
         } else if let Some((w, h)) = what.strip_prefix("screen@").and_then(at) {
             // the game's screen set up again at this size (as the menu's resolution does)
             ev.push((t, Input::Poke(0, (w as u32) << 16 | h as u32)));
+        } else if what == "camera" || what.starts_with("camera@") {
+            match super::camera::Goal::parse(what.trim_start_matches("camera").trim_start_matches('@')) {
+                Some(p) => ev.push((t, Input::Camera(p))),
+                None => eprintln!("BW_INPUT: unknown camera place {what}"),
+            }
         } else if let Some((b, xy)) = what.split_once('@') {
             // `*<ms>`: how long the button stays down
             let (xy, hold) = xy.split_once('*').map_or((xy, 100), |(p, h)| (p, h.parse().unwrap_or(100)));
@@ -818,6 +827,12 @@ impl App {
                 if down && !repeat {
                     super::stats::toggle();
                     changed = self.options.is_some();
+                }
+                continue;
+            }
+            if let Input::Key { vk: super::camera::KEY, down, repeat, .. } = i {
+                if down && !repeat {
+                    super::camera::save();
                 }
                 continue;
             }
