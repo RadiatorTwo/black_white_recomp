@@ -1,0 +1,105 @@
+name: Build
+
+# releases only: a tag v*, or started by hand (Actions, Run workflow)
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  VERSION: ${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            launcher
+      # LTO for each test program takes minutes and tests nothing more
+      - name: Test
+        run: cargo test --release --locked
+        env:
+          CARGO_PROFILE_RELEASE_LTO: 'off'
+      - name: Test the launcher
+        run: cargo test --release --locked --manifest-path launcher/Cargo.toml
+      - name: Build
+        run: cargo build --release --locked
+      - name: Build the launcher
+        run: cargo build --release --locked --manifest-path launcher/Cargo.toml
+      - name: Package
+        shell: pwsh
+        run: |
+          $name = "black_white_recomp-$env:VERSION-windows-x64"
+          New-Item -ItemType Directory $name | Out-Null
+          Copy-Item target/release/black_white_recomp.exe, launcher/target/release/bw-launcher.exe, README.md, LICENSE $name
+          # the launcher's font
+          Copy-Item launcher/assets/OFL.txt "$name/LICENSE-Cinzel-font.txt"
+          Copy-Item -Recurse dist/game_files $name
+          Compress-Archive -Path $name -DestinationPath "$name.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: black_white_recomp-*.zip
+
+  linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Libraries
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libasound2-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            launcher
+      - name: Test
+        run: cargo test --release --locked
+        env:
+          CARGO_PROFILE_RELEASE_LTO: 'off'
+      - name: Test the launcher
+        run: cargo test --release --locked --manifest-path launcher/Cargo.toml
+      - name: Build
+        run: cargo build --release --locked
+      - name: Build the launcher
+        run: cargo build --release --locked --manifest-path launcher/Cargo.toml
+      - name: Package
+        run: |
+          name="black_white_recomp-$VERSION-linux-x64"
+          mkdir "$name"
+          cp target/release/black_white_recomp launcher/target/release/bw-launcher README.md LICENSE "$name"
+          # the launcher's font
+          cp launcher/assets/OFL.txt "$name/LICENSE-Cinzel-font.txt"
+          cp -r dist/game_files "$name"
+          tar czf "$name.tar.gz" "$name"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: black_white_recomp-*.tar.gz
+
+  # a draft: it is seen by nobody else until it is published by hand on the releases page
+  release:
+    if: github.ref_type == 'tag'
+    needs: [windows, linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          name: Black & White in Rust ${{ github.ref_name }}
+          body_path: dist/release-notes.md
+          files: |
+            black_white_recomp-*.zip
+            black_white_recomp-*.tar.gz

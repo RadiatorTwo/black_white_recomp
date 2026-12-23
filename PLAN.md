@@ -2,6 +2,10 @@
 
 ## Done
 
+- 2026-12-23: First release v0.1.0 prepared: README, build workflow for Windows and Linux,
+  release notes, the C runtime inside the programs, the test screenshots (`shot/`) no longer in
+  the repository. Open: the tag, a run of the packages as built by GitHub, Linux never played.
+
 - 2026-12-23: Moving over the land with a fast mouse (1000-8000 reports a second): the window
   system was asked for every message, so the game's message loop ran on while the mouse moved (up
   to 92 asks in one picture). Now it is asked once a picture, mouse moves are joined, no raw input

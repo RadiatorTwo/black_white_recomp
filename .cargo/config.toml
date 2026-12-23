@@ -1,0 +1,4 @@
+# The C runtime inside the programs: without it they need VCRUNTIME140.dll, which a Windows
+# without the Visual C++ redistributable does not have. Also holds for launcher/.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

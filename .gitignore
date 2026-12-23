@@ -14,3 +14,5 @@
 /*.exe
 /Patch*/
 black_white.log
+# screenshots of test runs
+/shot/

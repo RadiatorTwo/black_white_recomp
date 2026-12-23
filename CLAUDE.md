@@ -80,6 +80,11 @@ game's DLLs IFC22, LHLogR, LHaudiodllR, LHMultiplayerR, LHDialogLib, wearasr, bi
   Backups (`backups/`): `registry.txt` and `Profiles/` (saved games, creatures). Look in
   `theme.rs` (Cinzel, OFL, `assets/`); English texts. `launcher.cfg` next to it.
   `cargo build --release --manifest-path launcher/Cargo.toml`, `cargo test` there.
+- Releases (2026-12-23, `.github/workflows/build.yml`, after the other ports'): a tag `v*` tests and
+  builds Windows and Linux and makes a **draft** release with `dist/release-notes.md` (write it anew
+  for each version; the version stands in both Cargo.toml); published by hand. "Run workflow" builds
+  the packages without a release. Never ship a local build: it holds paths with the user's name.
+  `.cargo/config.toml` puts the C runtime into the programs (else VCRUNTIME140.dll is needed).
 - `src/game.rs`: loads `runblack.exe` and the DLLs (`DLLS`: each at its own base, moved by
   its relocations) as one image; seeds are the entries and the DLLs' exports. `SELFMOD` is
   marked as code (see below).
