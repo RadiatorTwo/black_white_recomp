@@ -2,6 +2,14 @@
 
 ## Done
 
+- 2026-12-23: The pace with VSync filling the display (a picture each refresh, one kept ready) no
+  longer left to the driver (from rust_pod_gold 216d702, POD's issue #22; its other changes are for
+  pictures between logic frames, which this game does not have). Ours besides: after the F10 menu
+  the driver's queue is let run empty first. Main game, world, 2560x1440 on the 120 Hz second
+  display: pictures 7.1-9.6 ms apart -> mostly 8.0-8.7 (120 fps both; before the first pause some spans
+  of 2 s still 7.2-9.4, not looked into), from the pace to the swap 6.8 -> 0.2 ms, also after
+  two pauses. Not tried: real fullscreen on the 480 Hz main display, Creature Isle.
+
 - 2026-12-23: First release v0.1.0 prepared: README, build workflow for Windows and Linux,
   release notes, the C runtime inside the programs, the test screenshots (`shot/`) no longer in
   the repository. Open: the tag, a run of the packages as built by GitHub, Linux never played.

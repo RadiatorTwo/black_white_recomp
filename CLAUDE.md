@@ -367,16 +367,20 @@ default Display), in the F10 menu and the launcher; `BW_VSYNC`, `BW_MAX_FPS` ove
 VSync a thread takes the refreshes from the window's own display (`vblank::grid`,
 D3DKMTWaitForVerticalBlankEvent) and each picture has a numbered one (`Turns`), swapped halfway
 before it; a limit that is no whole fraction of the rate keeps its average. A picture each
-refresh in fullscreen: the swap paces, from 100 Hz on with one picture kept ready
-(`gl::set_queue`). No grid (variable refresh, not Windows): the swap or the clock. Never pace by
+refresh in fullscreen, from 100 Hz on: one picture is kept ready (`gl::set_queue`) and the swap
+comes right after its turn's refresh. The pace always waits itself, never the driver (2026-12-23,
+from rust_pod_gold 216d702). The F10 menu's pictures have no turn: after them the first turn comes
+two refreshes later (`UNPACED`), else the driver keeps one too many and paces again. No grid (variable refresh, not Windows): the swap or the clock. Never pace by
 the swaps' ends or the compositor (the kit's LESSONS, Vsync; the setting `DisplayPace` that did is
 gone). Ours, not the kit's: no present thread here, so the measured time from the pace to the swap
 (`before_swap`) is left before the turn; `next_shown` is left out (no pictures between).
-`BW_PACE_LOG=1` logs every 2 s how many refreshes the pictures are apart. Measured on the 240 Hz
+`BW_PACE_LOG=1` logs every 2 s how many refreshes the pictures are apart, the shortest and longest
+time between two, and the wait in the pace (0 ms with vsync at the display's rate: the driver paces). Measured on the 240 Hz
 second display at 800x600, menu: limit 60 all 4 refreshes apart, limit 90 exactly 90 (80 before);
-world at 60: 60.0, ~92% 4 apart (with BW_SHOT writing pictures). One kept ready: only checked in
-the menu at 2560x1440 (160-195 fps, the menu's own speed; scripted clicks do not reach the menu's
-buttons at that size). The log names the display: `display: 240.00 Hz`.
+world at 60: 60.0, ~92% 4 apart (with BW_SHOT writing pictures). One kept ready:
+the world at 2560x1440 filling the 120 Hz second display, mostly 8.0-8.7 ms apart (2026-12-23; there
+"Spiel fortsetzen" is at 1280,600, and `RenderSize` must be 0: a chosen size makes a smaller window
+with BW_BACKGROUND). The log names the display: `display: 240.00 Hz`.
 The launcher's Display tab sets the same eight values straight in `registry.txt`
 (`launcher/src/display.rs`, read and written each time).
 Resolution without a restart (2026-12-14): the menu's resolution sets the game's screen at

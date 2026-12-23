@@ -10,7 +10,7 @@
 
 use super::advapi32;
 use super::vblank::Grid;
-use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -139,8 +139,10 @@ static PACER: Pacer = Pacer::new();
 /// turn. With vsync each picture has a refresh of the display it is shown at (`vblank::grid`);
 /// without, or where the refreshes are not known, they come by the clock.
 pub fn pace() {
+    let from = Instant::now();
     pace_now();
-    *PACED.lock().unwrap() = Some(Instant::now());
+    let now = Instant::now();
+    *PACED.lock().unwrap() = Some((now, now - from));
 }
 
 fn pace_now() {
@@ -154,13 +156,11 @@ fn pace_now() {
         return PACER.pace(limit);
     };
     let period = period_on(limit, every);
-    // a picture each refresh in fullscreen: the swap itself paces
     let each = period.div_duration_f64(every) < 1.02;
-    let filled = super::window::fills_display();
-    let queue = each && filled && every < QUEUE_BELOW;
+    let queue = each && super::window::fills_display() && every < QUEUE_BELOW;
     super::gl::set_queue(queue);
     match super::vblank::grid() {
-        Some(g) => PACER.pace_on(period.div_duration_f64(g.every()), &g, each && filled, queue),
+        Some(g) => PACER.pace_on(period.div_duration_f64(g.every()), &g, queue, UNPACED.swap(false, Ordering::Relaxed)),
         // a variable refresh, or not Windows: the swap holds back what is too fast
         None if each => PACER.reset(),
         None => PACER.pace(period),
@@ -200,23 +200,40 @@ impl Pacer {
     }
 
     /// Each picture has its refresh of the display (`grid`), `step` refreshes after the one
-    /// before: this swap waits until only that refresh is ahead. `swap_waits`: a picture each
-    /// refresh in fullscreen, where the swap itself waits; `queue`: the driver keeps one ready
-    /// (`gl::set_queue`).
-    fn pace_on(&self, step: f64, grid: &Grid, swap_waits: bool, queue: bool) {
+    /// before: this swap waits until only that refresh is ahead. `queue`: the driver keeps one
+    /// ready (`gl::set_queue`).
+    ///
+    /// It waits here also where the swap itself waits (a picture each refresh in fullscreen): one
+    /// held back by the driver comes here after its time, and one the driver lets through must
+    /// not run ahead. Left to the driver, nothing paced after a pause in POD's race: it let the
+    /// swaps through (0.2 ms, 8.1 ms before at 120 Hz; POD's issue #22).
+    ///
+    /// `unpaced`: pictures were shown without a turn since the last one (the port's menu). After a
+    /// pause the driver still holds up to two of them, and with one more than it should each swap
+    /// waited in the driver from then on (6.8 ms at 120 Hz, no wait here, the pictures 7.2 to
+    /// 9.6 ms apart, until a hitch emptied it): the first turn comes when they are shown.
+    fn pace_on(&self, step: f64, grid: &Grid, queue: bool, unpaced: bool) {
         *self.next.lock().unwrap() = None;
         let mut turns = self.turns.lock().unwrap();
-        let t = Turns::next(*turns, grid.position(Instant::now()), step, queue);
+        let mut now = grid.position(Instant::now());
+        // (not where the game shows pictures both ways all the time)
+        let paused = turns.is_none_or(|l| now > l.refresh as f64 + step + 3.0);
+        if queue && unpaced && paused {
+            now += 2.0;
+        }
+        let t = Turns::next(*turns, now, step, queue);
         *turns = Some(t);
         drop(turns);
-        if !swap_waits {
-            // the swap halfway from the refresh before: clear of both, a little early or late
-            // does not matter. It comes after the picture is shown (resolved, copied, the window
-            // drawn, all on this thread, unlike the kit's present thread): that time is left
-            let cost = (*SHOW_COST.lock().unwrap()).min(grid.every() / 2);
-            let at = grid.time(t.refresh as f64 - 0.5);
-            sleep_until(at.checked_sub(cost).unwrap_or(at));
+        if queue {
+            // right after its turn's refresh: it is shown at the next, so there is time to show it
+            return sleep_until(grid.time(t.refresh as f64 + 0.1));
         }
+        // the swap halfway from the refresh before: clear of both, a little early or late does
+        // not matter. It comes after the picture is shown (resolved, copied, the window drawn, all
+        // on this thread, unlike the kit's present thread): that time is left
+        let cost = (*SHOW_COST.lock().unwrap()).min(grid.every() / 2);
+        let at = grid.time(t.refresh as f64 - 0.5);
+        sleep_until(at.checked_sub(cost).unwrap_or(at));
     }
 }
 
@@ -266,33 +283,43 @@ impl Turns {
     }
 }
 
-/// When `pace` returned, and how long showing the picture from there to the swap takes (the
+/// When `pace` returned and how long it waited, and how long showing the picture from there to the swap takes (the
 /// longest lately, slowly forgotten).
-static PACED: Mutex<Option<Instant>> = Mutex::new(None);
+static PACED: Mutex<Option<(Instant, Duration)>> = Mutex::new(None);
 static SHOW_COST: Mutex<Duration> = Mutex::new(Duration::ZERO);
+
+/// A picture was shown without `pace` before it (the port's menu, the window drawn anew).
+static UNPACED: AtomicBool = AtomicBool::new(false);
 
 /// The window is about to swap (`gl::Gl::draw`): the time since `pace` is the cost of showing.
 pub fn before_swap() {
-    if let Some(t) = PACED.lock().unwrap().take() {
+    if let Some((t, waited)) = PACED.lock().unwrap().take() {
         let c = t.elapsed();
         let mut cost = SHOW_COST.lock().unwrap();
         *cost = c.max(cost.mul_f64(0.95));
         drop(cost);
-        log_swap(c);
+        log_swap(waited, c);
+    } else {
+        UNPACED.store(true, Ordering::Relaxed);
     }
 }
 
 /// `BW_PACE_LOG=1`: every 2 s the pictures a second, how many refreshes their swaps are apart
-/// (1, 2, .. 7, 8 or more) the mean time from the pace to the swap,
-/// and whether the driver keeps a picture ready.
-fn log_swap(cost: Duration) {
+/// (1, 2, .. 7, 8 or more), the shortest and the longest time between two of them, the mean wait
+/// in the pace (none: the driver paces), the mean time from the pace to the swap, and whether the driver keeps a picture ready.
+fn log_swap(waited: Duration, cost: Duration) {
     struct Log {
         since: Instant,
         last: Option<i64>,
+        /// the last swap, and the shortest and longest time between two
+        at: Option<Instant>,
+        between: (Duration, Duration),
         n: u32,
+        waited: Duration,
         cost: Duration,
         apart: [u32; 9],
     }
+    const NONE: (Duration, Duration) = (Duration::MAX, Duration::ZERO);
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static LOG: Mutex<Option<Log>> = Mutex::new(None);
     if !*ON.get_or_init(|| std::env::var_os("BW_PACE_LOG").is_some_and(|v| v != "0")) {
@@ -301,24 +328,31 @@ fn log_swap(cost: Duration) {
     let now = Instant::now();
     let refresh = super::vblank::grid().map(|g| g.position(now).floor() as i64);
     let mut log = LOG.lock().unwrap();
-    let l = log.get_or_insert(Log { since: now, last: None, n: 0, cost: Duration::ZERO, apart: [0; 9] });
+    let l = log.get_or_insert(Log { since: now, last: None, at: None, between: NONE, n: 0, waited: Duration::ZERO, cost: Duration::ZERO, apart: [0; 9] });
     l.n += 1;
+    l.waited += waited;
     l.cost += cost;
     if let (Some(a), Some(b)) = (l.last, refresh) {
         l.apart[(b - a).clamp(0, 8) as usize] += 1;
     }
     l.last = refresh;
+    if let Some(d) = l.at.replace(now).map(|at| now - at) {
+        l.between = (l.between.0.min(d), l.between.1.max(d));
+    }
     let t = now - l.since;
     if t >= Duration::from_secs(2) {
         eprintln!(
-            "pace: {:.1} pictures a second, refreshes apart (0..8+) {:?}, to the swap {:.2} ms, grid {}, one kept ready {}",
+            "pace: {:.1} pictures a second, refreshes apart (0..8+) {:?}, {:.2} to {:.2} ms, waited {:.2} ms, to the swap {:.2} ms, grid {}, one kept ready {}",
             l.n as f64 / t.as_secs_f64(),
             l.apart,
+            l.between.0.as_secs_f64() * 1000.0,
+            l.between.1.as_secs_f64() * 1000.0,
+            l.waited.as_secs_f64() * 1000.0 / l.n as f64,
             l.cost.as_secs_f64() * 1000.0 / l.n as f64,
             if refresh.is_some() { "yes" } else { "no" },
             if super::gl::queue() { "yes" } else { "no" }
         );
-        *l = Log { since: now, last: refresh, n: 0, cost: Duration::ZERO, apart: [0; 9] };
+        *l = Log { since: now, last: refresh, at: Some(now), between: NONE, n: 0, waited: Duration::ZERO, cost: Duration::ZERO, apart: [0; 9] };
     }
 }
 
@@ -419,6 +453,42 @@ mod tests {
             assert!(last.is_none_or(|l| t.refresh - l >= 4));
             last = Some(t.refresh);
         }
+    }
+
+    /// A picture each refresh in fullscreen, and a driver that holds no swap back: the pace alone
+    /// keeps them a refresh apart, each right after its turn's refresh (one is kept ready).
+    #[test]
+    fn paces_what_the_driver_lets_through() {
+        let g = Grid::steady(Instant::now(), Duration::from_micros(8333));
+        let p = Pacer::new();
+        let from = g.position(Instant::now());
+        for _ in 0..6 {
+            p.pace_on(1.0, &g, true, false);
+            let t = p.turns.lock().unwrap().unwrap();
+            assert!(g.position(Instant::now()) >= t.refresh as f64 + 0.09);
+        }
+        assert!(g.position(Instant::now()) - from > 4.9);
+    }
+
+    /// After a pause with pictures of the menu: the turns start when the driver has shown them.
+    #[test]
+    fn waits_for_what_the_driver_holds() {
+        let g = Grid::steady(Instant::now(), Duration::from_micros(8333));
+        // refreshes from the first picture after a pause to its turn
+        let first = |unpaced| {
+            let p = Pacer::new();
+            let now = g.position(Instant::now());
+            *p.turns.lock().unwrap() = Some(Turns { refresh: now as i64 - 100, want: now.floor() - 100.0 });
+            p.pace_on(1.0, &g, true, unpaced);
+            let waited = g.position(Instant::now()) - now;
+            // the next one a refresh later
+            let turn = p.turns.lock().unwrap().unwrap().refresh;
+            p.pace_on(1.0, &g, true, true);
+            assert_eq!(p.turns.lock().unwrap().unwrap().refresh, turn + 1);
+            waited
+        };
+        assert!(first(true) > 1.0);
+        assert!(first(false) < 1.0);
     }
 
     #[test]
