@@ -2,6 +2,11 @@
 
 ## Done
 
+- 2026-12-23: Moving over the land with a fast mouse (1000-8000 reports a second): the window
+  system was asked for every message, so the game's message loop ran on while the mouse moved (up
+  to 92 asks in one picture). Now it is asked once a picture, mouse moves are joined, no raw input
+  (`user32::State::look`, both games). Confirmed by the user with the real mouse.
+
 - 2026-12-23: The lifter rebuilt (CLAUDE.md, "The lifter"): floating point stays in processor
   registers as floats, compare and jump are one, calls store only what is read later. 800x600, no
   VSync, unlimited, each game alone, same saved game, two runs each by turns: main game 366 -> 710 fps (main

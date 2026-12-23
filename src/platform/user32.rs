@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use crate::rt::Cpu;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The desktop the game sees. Windowed, DirectDraw's primary surface is this whole desktop and
 /// only the main window's part of it is shown.
@@ -74,6 +74,8 @@ struct State {
     main: u32,
     focus: u32,
     queue: VecDeque<Msg>,
+    /// when the window system was asked in the game's present round (`State::look`)
+    asked: Option<Instant>,
     timers: Vec<Timer>,
     /// GetAsyncKeyState: bit 7 down, bit 0 pressed since the last query
     keys: [u8; 256],
@@ -89,6 +91,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     main: 0,
     focus: 0,
     queue: VecDeque::new(),
+    asked: None,
     timers: Vec::new(),
     keys: [0; 256],
     mouse: (0, 0),
@@ -97,6 +100,51 @@ static STATE: Mutex<State> = Mutex::new(State {
 
 fn st() -> MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What a look for a message does first (`State::look`).
+#[derive(Debug, PartialEq)]
+enum Look {
+    /// one is waiting
+    Take,
+    /// ask the window system
+    Ask,
+    /// say that there is none
+    Nothing,
+}
+
+impl State {
+    /// The game empties its queue once a picture (0x7db940: PeekMessageA until it finds nothing).
+    /// The window system is asked once in such a round, at its start, not for every message: a
+    /// fast mouse (1000 to 8000 reports a second) has moved again by the time the game has dealt
+    /// with its last move, and the round went on for up to 20 ms. It is asked even when messages
+    /// wait: the game posts two to itself every picture (0x8007). A round is given up after
+    /// `ROUND`, for a caller that only looks and never takes.
+    fn look(&mut self, min: u32, max: u32, now: Instant) -> Look {
+        const ROUND: Duration = Duration::from_millis(50);
+        if self.asked.is_none_or(|t| now.duration_since(t) > ROUND) {
+            self.asked = Some(now);
+            Look::Ask
+        } else if self.queue.iter().any(|m| wanted(m.msg, min, max)) {
+            Look::Take
+        } else {
+            self.asked = None;
+            Look::Nothing
+        }
+    }
+
+    /// A move of the mouse: one still waiting at the queue's end takes the new place, as in Windows.
+    fn push_move(&mut self, m: Msg) {
+        match self.queue.back_mut() {
+            Some(last) if last.msg == WM_MOUSEMOVE && last.hwnd == m.hwnd => *last = m,
+            _ => self.queue.push_back(m),
+        }
+    }
+}
+
+/// Whether a message is in a filter's range (0, 0: every message).
+fn wanted(msg: u32, min: u32, max: u32) -> bool {
+    min == 0 && max == 0 || (min..=max).contains(&msg)
 }
 
 /// The game's main window (the first top-level one).
@@ -185,7 +233,7 @@ fn poll(wait: Duration) {
             Input::Char(ch) => s.queue.push_back(m(WM_CHAR, ch as u32, 1)),
             Input::Move(x, y) => {
                 s.mouse = (x, y);
-                s.queue.push_back(m(WM_MOUSEMOVE, buttons(&s.keys), (x as u32 & 0xffff) | (y as u32) << 16));
+                s.push_move(m(WM_MOUSEMOVE, buttons(&s.keys), (x as u32 & 0xffff) | (y as u32) << 16));
             }
             Input::Button(b, down) => {
                 let vk = [1u8, 2, 4][b as usize];
@@ -292,10 +340,9 @@ pub fn dispatch(c: &mut Cpu, m: &Msg) -> u32 {
 
 fn take_msg(min: u32, max: u32, remove: bool) -> Option<Msg> {
     let mut s = st();
-    let wanted = |msg| min == 0 && max == 0 || (min..=max).contains(&msg);
-    let Some(k) = s.queue.iter().position(|m| wanted(m.msg)) else {
+    let Some(k) = s.queue.iter().position(|m| wanted(m.msg, min, max)) else {
         // WM_PAINT is not queued: it comes when nothing else is waiting
-        let h = s.wins.iter().find(|(_, w)| w.dirty).map(|(&h, _)| h).filter(|_| wanted(WM_PAINT))?;
+        let h = s.wins.iter().find(|(_, w)| w.dirty).map(|(&h, _)| h).filter(|_| wanted(WM_PAINT, min, max))?;
         return Some(Msg { hwnd: h, msg: WM_PAINT, wp: 0, lp: 0 });
     };
     if remove { s.queue.remove(k) } else { s.queue.get(k).copied() }
@@ -339,14 +386,19 @@ fn write_msg(p: u32, m: &Msg) {
 
 fn peek_message(c: &mut Cpu) -> u32 {
     let (p, min, max, flags) = (arg(c, 0), arg(c, 2), arg(c, 3), arg(c, 4));
-    poll(Duration::ZERO);
+    let look = st().look(min, max, Instant::now());
+    if look == Look::Ask {
+        poll(Duration::ZERO);
+    }
     super::display::apply_screen(c);
-    match take_hooked(c, min, max, flags & 1 != 0) {
+    let m = if look == Look::Nothing { None } else { take_hooked(c, min, max, flags & 1 != 0) };
+    match m {
         Some(m) => {
             write_msg(p, &m);
             1
         }
         None => {
+            st().asked = None; // the round is over
             // menus poll in a loop: let others run; a mission draws between its steps instead
             // (giving the time slice away there costs whole milliseconds when the core is busy)
             if !super::fps::active() {
@@ -360,7 +412,10 @@ fn peek_message(c: &mut Cpu) -> u32 {
 fn get_message(c: &mut Cpu) -> u32 {
     let (p, min, max) = (arg(c, 0), arg(c, 2), arg(c, 3));
     loop {
-        poll(Duration::ZERO);
+        // GetMessageA waits for a message: no `Look::Nothing` here
+        if st().look(min, max, Instant::now()) != Look::Take {
+            poll(Duration::ZERO);
+        }
         if let Some(m) = take_hooked(c, min, max, true) {
             write_msg(p, &m);
             return (m.msg != WM_QUIT) as u32;
@@ -1212,3 +1267,89 @@ pub const IMPORTS: &[Import] = &[
     ("CallNextHookEx", 4, ret0),
     ("wsprintfA", -1, wsprintf),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state() -> State {
+        State {
+            classes: BTreeMap::new(),
+            wins: BTreeMap::new(),
+            next: 0,
+            main: 1,
+            focus: 1,
+            queue: VecDeque::new(),
+            asked: None,
+            timers: Vec::new(),
+            keys: [0; 256],
+            mouse: (0, 0),
+            hooks: Vec::new(),
+        }
+    }
+
+    fn msg(msg: u32, lp: u32) -> Msg {
+        Msg { hwnd: 1, msg, wp: 0, lp }
+    }
+
+    /// A mouse that has always moved again when the window system is asked: the game's loop
+    /// (0x7db940) still ends, and every round asks once, also with the game's own messages
+    /// waiting (0x8007, two a picture).
+    #[test]
+    fn a_round_asks_once_while_the_mouse_moves() {
+        let (mut s, now) = (state(), Instant::now());
+        for own in [0, 2, 2, 0, 2] {
+            for _ in 0..own {
+                s.queue.push_back(msg(0x8007, 0));
+            }
+            let (mut asked, mut got) = (0, 0);
+            loop {
+                match s.look(0, 0, now) {
+                    Look::Nothing => break,
+                    Look::Ask => {
+                        asked += 1;
+                        s.push_move(msg(WM_MOUSEMOVE, 0));
+                    }
+                    Look::Take => {}
+                }
+                s.queue.pop_front().unwrap();
+                got += 1;
+                assert!(got < 10, "the round does not end");
+            }
+            assert_eq!((asked, got), (1, own + 1));
+        }
+    }
+
+    /// Looking without ever taking the message does not keep the input out.
+    #[test]
+    fn a_message_never_taken_does_not_stop_the_input() {
+        let (mut s, now) = (state(), Instant::now());
+        s.queue.push_back(msg(0x8007, 0));
+        assert_eq!(s.look(0, 0, now), Look::Ask);
+        assert_eq!(s.look(0, 0, now), Look::Take);
+        assert_eq!(s.look(0, 0, now + Duration::from_millis(60)), Look::Ask);
+    }
+
+    #[test]
+    fn moves_are_joined_only_with_the_last_message() {
+        let mut s = state();
+        s.push_move(msg(WM_MOUSEMOVE, 1));
+        s.push_move(msg(WM_MOUSEMOVE, 2));
+        s.queue.push_back(msg(0x201, 2));
+        s.push_move(msg(WM_MOUSEMOVE, 3));
+        s.push_move(msg(WM_MOUSEMOVE, 4));
+        let got: Vec<_> = s.queue.iter().map(|m| (m.msg, m.lp)).collect();
+        assert_eq!(got, [(WM_MOUSEMOVE, 2), (0x201, 2), (WM_MOUSEMOVE, 4)]);
+    }
+
+    /// A look for some messages only (WM_CHAR, 0x7f4d90) is not answered by others.
+    #[test]
+    fn a_filter_looks_past_other_messages() {
+        let (mut s, now) = (state(), Instant::now());
+        s.queue.push_back(msg(WM_KEYDOWN, 0));
+        assert_eq!(s.look(WM_CHAR, WM_CHAR, now), Look::Ask);
+        assert_eq!(s.look(WM_CHAR, WM_CHAR, now), Look::Nothing);
+        assert_eq!(s.look(0, 0, now), Look::Ask);
+        assert_eq!(s.look(0, 0, now), Look::Take);
+    }
+}

@@ -85,8 +85,11 @@ fn with_host<R>(f: impl FnOnce(&mut Host) -> R) -> R {
             winit::platform::windows::EventLoopBuilderExtWindows::with_any_thread(&mut b, true);
             #[cfg(all(unix, not(target_os = "android"), not(target_vendor = "apple")))]
             winit::platform::x11::EventLoopBuilderExtX11::with_any_thread(&mut b, true);
+            let event_loop = b.build().expect("cannot open the window system");
+            // no raw input: nobody reads it here, and a fast mouse sends thousands a second
+            event_loop.listen_device_events(winit::event_loop::DeviceEvents::Never);
             Host {
-                event_loop: b.build().expect("cannot open the window system"),
+                event_loop,
                 app: App {
                     want: None,
                     window: None,

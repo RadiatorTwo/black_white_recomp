@@ -282,7 +282,14 @@ default case, table 0x7dc894); in play, 0x7e4810 reads the system mouse's DIMOUS
 adds lZ to the zoom counter 0xe85300 (callers 0x44f9e8, 0x4528a3, 0x54d858, 0x5f8efd,
 0x5f95dc; not in the menus or the creature select). `dinput.rs` reports the wheel's turns
 there (120 a notch, `user32::take_wheel`; turns unread for 0.5 s are dropped). `BW_INPUT`
-takes `wheel@<notches>`. Key bindings live per profile in HKCU `...\LHMultiplayer\Profiles\<name>`
+takes `wheel@<notches>`. The game empties its message queue once a picture (0x7db940, from the Flip
+0x7de090: PeekMessageA until it finds nothing) and posts two messages to itself (0x8007) each time;
+the window system is asked once in such a round (`State::look`), waiting mouse moves are joined, and
+there is no raw input (2026-12-23). Asked for every message, a mouse with 1000-8000 reports a second
+kept the round going (up to 92 asks and 20 ms in one picture: moving over the land stuttered; the old
+advice for the original was a mouse at 125 Hz). `BW_INPUT` does not show this: posted WM_MOUSEMOVE
+does. The camera shaking for 0.4 s while pulling the land is the game's own (0x821050, from 0x45a960:
+the edge of the area the story allows). Key bindings live per profile in HKCU `...\LHMultiplayer\Profiles\<name>`
 (`Key <n> Primary`, `Primary Mod`, `Mouse Button`; loaded by 0x4713d0 through LHMultiplayerR's
 LHNetGetCurrentProfileUlong, LHLogR's RegEnumValueA). A profile without them gets the defaults
 of 0x46f890, whose wheel and middle-button bindings depend on the "mouse has a wheel" flag
