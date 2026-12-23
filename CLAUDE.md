@@ -353,7 +353,8 @@ Texture filter (menu and launcher, `display::texture_filter`, REG_DWORD `Texture
 Original, 1 Trilinear, 2-16 anisotropic, default 16; `BW_TEXFILTER=<n>`): `d3d.rs` makes
 mipmaps for every game texture at upload (always, so a change never meets a texture without
 them) and samples LINEAR_MIPMAP_LINEAR plus TEXTURE_MAX_ANISOTROPY (clamped to GL's maximum)
-where the game's MINFILTER is linear; point sampling (blits, the game's choice) stays. The
+where the game's MINFILTER is linear; point sampling (blits, the game's choice) stays. Not for the
+creatures' shadows (`LINEAR_NO_MIPS`): clamped, their empty border must stay empty (2026-12-23). The
 game gets no mip chains from `ddraw.rs` (no attached mipmap surfaces), so these are ours.
 Frame display (2026-12-14, `stats.rs` from recomp_kit): frames a second, mean, longest and
 99th percentile frame time and a 4 s graph in the window's top left corner, counted at the

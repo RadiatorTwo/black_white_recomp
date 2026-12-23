@@ -629,6 +629,8 @@ const TSS_ADDRESSV: usize = 14;
 const TSS_BORDERCOLOR: usize = 15;
 const TSS_MAGFILTER: usize = 16;
 const TSS_MINFILTER: usize = 17;
+/// Ours, as TSS_MINFILTER: linear, never the mipmaps (Direct3D's end at 3).
+const LINEAR_NO_MIPS: u32 = 0x10;
 
 /// What the device was told: render states, texture stage states, textures, viewport.
 #[derive(Clone)]
@@ -1549,7 +1551,14 @@ pub(super) fn draw_land(pass: super::land::Pass) {
         let mut rs = [0; 64];
         rs.copy_from_slice(&st.rs[..64]);
         rs[RS_CULLMODE] = 3;
-        let state = Pipe { mode: glow::TRIANGLES, tex, rs, ts: st.tss[0], viewport: st.viewport };
+        let mut ts = st.tss[0];
+        if pass == super::land::Pass::Shadow {
+            // The shadow's texture lies on whole blocks, clamped: its empty border is what is beside
+            // the shadow. In a mipmap the shadow reaches that border: seen from far above four
+            // bands and a square of shadow went out from the creature.
+            ts[TSS_MINFILTER] = LINEAR_NO_MIPS;
+        }
+        let state = Pipe { mode: glow::TRIANGLES, tex, rs, ts, viewport: st.viewport };
         let mut l = r.land.take().unwrap_or_else(|| Box::new(super::land::Land::new(gl)));
         l.queue(r, gl, state.merged(), &state, state.alpha_test(), pass);
         r.land = Some(l);
@@ -2478,7 +2487,7 @@ impl Cache {
         // reads the mipmaps (`texture` makes them), anisotropic as far as GL allows.
         // Point sampling (blits, the game's own choice) stays as it is.
         let choice = super::display::texture_filter();
-        let smooth = ts[TSS_MINFILTER] >= 2 && choice >= 1;
+        let smooth = ts[TSS_MINFILTER] >= 2 && ts[TSS_MINFILTER] != LINEAR_NO_MIPS && choice >= 1;
         let min = if smooth { glow::LINEAR_MIPMAP_LINEAR as i32 } else { filter(ts[TSS_MINFILTER]) };
         let aniso = if smooth { (choice as f32).clamp(1.0, max_aniso(gl)) as i32 } else { 1 };
         [filter(ts[TSS_MAGFILTER]), min, wrap(ts[TSS_ADDRESSU]), wrap(ts[TSS_ADDRESSV]), aniso]

@@ -2,6 +2,12 @@
 
 ## Done
 
+- 2026-12-23: From far above in a small window the creature drew four bands and a square of shadow
+  around it (seen by the user at 800x600): its 32x32 shadow texture was sampled from our mipmaps,
+  where the shadow reaches the empty border, which clamping carries on over the block. The shadow's
+  pass reads no mipmaps now (`d3d::draw_land`, `LINEAR_NO_MIPS`). Main game, the same scene before
+  and after, GPU and CPU shadows; Creature Isle (same code) not looked at.
+
 - 2026-12-23: The pace with VSync filling the display (a picture each refresh, one kept ready) no
   longer left to the driver (from rust_pod_gold 216d702, POD's issue #22; its other changes are for
   pictures between logic frames, which this game does not have). Ours besides: after the F10 menu
