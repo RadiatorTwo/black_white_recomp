@@ -19,6 +19,8 @@ images, the patch EXEs and `Patch*/` are git-ignored.
 - Speaks German; explain in plain words, give a recommendation, not a survey.
 - Confirm before anything outward-facing or destructive (pushing, deleting).
 - No AI attribution lines in commits.
+- What can be switched is a setting in the F10 menu and in the launcher, always both. Never a new
+  environment variable; for tests a parameter of the program (`config::arg`, `--name=value`).
 
 ## The game files
 
@@ -357,6 +359,13 @@ them) and samples LINEAR_MIPMAP_LINEAR plus TEXTURE_MAX_ANISOTROPY (clamped to G
 where the game's MINFILTER is linear; point sampling (blits, the game's choice) stays. Not for the
 creatures' shadows (`LINEAR_NO_MIPS`): clamped, their empty border must stay empty (2026-12-23). The
 game gets no mip chains from `ddraw.rs` (no attached mipmap surfaces), so these are ours.
+Anti-aliasing and the alpha test (2026-12-23, `cut` in `d3d.rs`'s `FS`, so for the device's draws,
+models and land): the trees are blended, alpha tested (reference 0xc4-0xce of 255, lower while they
+fade) and write depth, so their outline is the test's hard cut. With multisampling the shader sets
+gl_SampleMask by how far the alpha is from the reference, in units of its change per pixel; not for
+2D graphics (`bounds`). It needs GL_ARB_sample_shading, else the test stays hard. Setting
+"Smooth leaves" (F10 menu and launcher, REG_DWORD `SmoothLeaves`, default on; `--smooth-leaves=0`
+overrides it: the hard test, to compare). BW_D3D_LOG shows the test (on, function, reference).
 Frame display (2026-12-14, `stats.rs` from recomp_kit): frames a second, mean, longest and
 99th percentile frame time and a 4 s graph in the window's top left corner, counted at the
 game's Flips (`ddraw::s_flip`), drawn by `Gl::draw_stats` after the BW_SHOT read-back (not in
@@ -383,7 +392,7 @@ world at 60: 60.0, ~92% 4 apart (with BW_SHOT writing pictures). One kept ready:
 the world at 2560x1440 filling the 120 Hz second display, mostly 8.0-8.7 ms apart (2026-12-23; there
 "Spiel fortsetzen" is at 1280,600, and `RenderSize` must be 0: a chosen size makes a smaller window
 with BW_BACKGROUND). The log names the display: `display: 240.00 Hz`.
-The launcher's Display tab sets the same eight values straight in `registry.txt`
+The launcher's Display tab sets the same nine values straight in `registry.txt`
 (`launcher/src/display.rs`, read and written each time).
 Resolution without a restart (2026-12-14): the menu's resolution sets the game's screen at
 once, in the menus and in the world (`display::set_mode`, called by `apply_screen` after a

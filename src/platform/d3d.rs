@@ -18,7 +18,8 @@
 //! target left and right (the `origin` uniform), a viewport or clear over the whole width
 //! reaches over them too (`widen`), DirectDraw's pixels go between them.
 //! Antialiasing (`display::msaa`): the framebuffer is multisampled, resolved into the colour
-//! texture before a flip shows it and before it is written back (`resolve`).
+//! texture before a flip shows it and before it is written back (`resolve`). What the alpha test
+//! cuts out of a triangle (leaves, fences) is antialiased by the shader's `cut`.
 //!
 //! Methods that are not needed yet return D3D_OK or say "unsupported".
 
@@ -803,6 +804,8 @@ uniform int add_specular;
 uniform int fog;
 uniform vec3 fog_color;
 uniform vec3 fog_table;
+// the menu's "Smooth leaves" (see `cut`)
+uniform int smooth_cut;
 // centroid: with multisampling a pixel at a triangle's edge is computed where the triangle
 // is, not at its centre outside it (the uv there past a tile's edge in the texture: thin gaps)
 centroid in vec4 diffuse;
@@ -856,6 +859,29 @@ bool passes(float a) {
     }
 }
 
+// The alpha test, antialiased: leaves and fences are cut out of their triangles by the texture's
+// alpha, all samples of a pixel alike, so multisampling did nothing for them. Where the alpha
+// crosses the reference within a pixel, as many of its samples are drawn as lie on the inner side
+// (alpha to coverage, but at the game's reference and without touching what is translucent
+// further in); `a` is at least the reference then. Not for 2D graphics (`bounds`: gaps between
+// its tiles), and as Direct3D does it without multisampling.
+bool cut(inout float a) {
+#ifdef GL_ARB_sample_shading
+    // how much the alpha changes from this pixel to the next: outside the branches
+    float change = fwidth(a) * 255.0;
+    gl_SampleMask[0] = -1;
+    if (smooth_cut != 0 && gl_NumSamples > 1 && bounds.x < -1e29 && (alpha_func == 5 || alpha_func == 7)) {
+        float least = alpha_ref + (alpha_func == 5 ? 1.0 : 0.0);
+        float inside = clamp((a * 255.0 - least + 0.5) / max(change, 1e-3) + 0.5, 0.0, 1.0);
+        int n = int(inside * float(gl_NumSamples) + 0.5);
+        if (n < gl_NumSamples) gl_SampleMask[0] = (1 << n) - 1;
+        a = max(a, least / 255.0);
+        return n > 0;
+    }
+#endif
+    return passes(a);
+}
+
 // 2D graphics at a higher resolution: the texture's alpha as at the game's resolution, at the
 // centre of the game's pixel (else filtering made a tile's edge next to transparent texels
 // partly transparent, where at the game's resolution it is not: thin gaps); its colour
@@ -904,7 +930,7 @@ void main() {
     // (black, alpha 0, alpha op "texture") is to be invisible, not opaque black
     vec4 c = textured == 0 ? diffuse : clamp(vec4(op(color_op, t).rgb, op(alpha_op, t).a), 0.0, 1.0);
     if (add_specular != 0) c.rgb = min(c.rgb + specular.rgb, 1.0);
-    if (!passes(c.a)) discard;
+    if (!cut(c.a)) discard;
     // fog: 1 vertex, 2 exponential, 3 exponential squared, 4 linear (start, end, density)
     float f = 1.0;
     if (fog == 1) f = specular.a;
@@ -915,6 +941,10 @@ void main() {
     color = c;
 }
 "#;
+
+/// The first line of a program with `FS`: gl_SampleMask for `cut` (every GL 4, and most of 3.3;
+/// without it the alpha test stays hard).
+const FS_HEAD: &str = "#extension GL_ARB_sample_shading : enable\n";
 
 /// Before `FS`: one texture, and the alpha operation and test the same for the whole draw.
 const ONE_TEXTURE: &str = r#"
@@ -974,7 +1004,7 @@ ivec2 texels() {{
 /// them as outputs (`flat out`: `int slot`, from `Render::slot`, `int alpha_func`, `float
 /// alpha_ref`, `ivec3 alpha_op`).
 pub(super) fn many_program(gl: &Context, vs: &str, alpha_op: bool) -> OwnProgram {
-    let prog = super::gl::compile(gl, vs, &format!("{}{FS}", many_textures(alpha_op)));
+    let prog = super::gl::compile(gl, vs, &format!("{FS_HEAD}{}{FS}", many_textures(alpha_op)));
     let mut u = Uniforms::of(gl, prog);
     let units: Vec<i32> = (0..SLOTS as i32).map(|k| FIRST_UNIT as i32 + k).collect();
     unsafe {
@@ -1003,6 +1033,7 @@ pub(super) struct Uniforms {
     fog: Option<glow::UniformLocation>,
     fog_color: Option<glow::UniformLocation>,
     fog_table: Option<glow::UniformLocation>,
+    smooth_cut: Option<glow::UniformLocation>,
 }
 
 impl Uniforms {
@@ -1024,6 +1055,7 @@ impl Uniforms {
             fog: l("fog"),
             fog_color: l("fog_color"),
             fog_table: l("fog_table"),
+            smooth_cut: l("smooth_cut"),
         }
     }
 }
@@ -1461,7 +1493,7 @@ impl Uniform {
 }
 
 pub fn own_program(gl: &Context, vs: &str) -> OwnProgram {
-    let prog = super::gl::compile(gl, vs, &format!("{ONE_TEXTURE}{FS}"));
+    let prog = super::gl::compile(gl, vs, &format!("{FS_HEAD}{ONE_TEXTURE}{FS}"));
     OwnProgram { prog, u: Uniforms::of(gl, prog) }
 }
 
@@ -2340,6 +2372,7 @@ impl Render {
                 fog,
                 fog_table: [ff(RS_FOGTABLESTART), ff(RS_FOGTABLEEND), ff(RS_FOGTABLEDENSITY)],
                 fog_color: [fc[0], fc[1], fc[2]],
+                smooth_cut: super::display::smooth_leaves() as i32,
             };
             let have = c.fs.entry(prog).or_insert_with(|| {
                 gl.uniform_1_i32(u.tex.as_ref(), 0);
@@ -2386,6 +2419,9 @@ impl Render {
             }
             if have.fog_color != want.fog_color {
                 gl.uniform_3_f32_slice(u.fog_color.as_ref(), &want.fog_color);
+            }
+            if have.smooth_cut != want.smooth_cut {
+                gl.uniform_1_i32(u.smooth_cut.as_ref(), want.smooth_cut);
             }
             *have = want;
 
@@ -2511,6 +2547,7 @@ struct FsUniforms {
     fog: i32,
     fog_table: [f32; 3],
     fog_color: [f32; 3],
+    smooth_cut: i32,
 }
 
 impl FsUniforms {
@@ -2531,6 +2568,7 @@ impl FsUniforms {
             fog: -1,
             fog_table: [f32::NAN; 3],
             fog_color: [-1.0; 3],
+            smooth_cut: -1,
         }
     }
 }
@@ -2682,7 +2720,7 @@ fn draw(kind: u32, fvf: u32, verts: u32, n: u32, seq: &[u32]) {
                 hi[k] = hi[k].max(v.pos[k]);
             }
         }
-        let full = STATE.with_borrow(|st| (st.tss[0][..8].to_vec(), st.tss[1][..8].to_vec(), st.rs[RS_ALPHATESTENABLE], st.rs[RS_ZWRITEENABLE], st.rs[RS_TEXTUREFACTOR]));
+        let full = STATE.with_borrow(|st| (st.tss[0][..8].to_vec(), st.tss[1][..8].to_vec(), [RS_ALPHATESTENABLE, RS_ALPHAFUNC, RS_ALPHAREF].map(|k| st.rs[k]), st.rs[RS_ZWRITEENABLE], st.rs[RS_TEXTUREFACTOR]));
         let (mut ulo, mut uhi) = ([f32::MAX; 2], [f32::MIN; 2]);
         for v in &vs {
             for k in 0..2 {

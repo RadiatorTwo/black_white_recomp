@@ -2,6 +2,14 @@
 
 ## Done
 
+- 2026-12-23: Anti-aliasing also for what the alpha test cuts out (leaves, fences): multisampling
+  smoothed only the triangles' edges. The shader draws as many of a pixel's samples as lie inside
+  the cut (`cut` in `d3d.rs`), with Anti-aliasing's 2x/4x/8x; blending and the
+  game's reference stay. Setting "Smooth leaves" (default on) in the F10 menu and the launcher. Main game, same scene, hard and new at 8x, new at off/2x/4x; Creature Isle
+  at 8x (new only). Speed at 2560x1440, 8x, two runs each by turns: ~712 -> ~706 fps (the main
+  thread limits there; the GPU's own load not measured). Open: by eye in motion; not tried on AMD,
+  Intel or Linux.
+
 - 2026-12-23: The launcher starts the game without its own handles (from rust_pod_gold 99c4e0c,
   `src/spawn.rs`): std's Command hands down every inheritable one, also the OpenGL driver's, and the
   game kept them until its end. POD's issue #14 (a blue screen when the game ended, only when the

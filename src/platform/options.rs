@@ -47,7 +47,7 @@ impl Row {
 
 /// The pages of Black & White's menu.
 pub fn pages() -> Vec<Page> {
-    vec![Page { title: "Display", rows: vec![fullscreen(), window_size(), colour_depth(), anti_aliasing(), texture_filter(), vsync(), max_fps(), show_fps()] }]
+    vec![Page { title: "Display", rows: vec![fullscreen(), window_size(), colour_depth(), anti_aliasing(), smooth_leaves(), texture_filter(), vsync(), max_fps(), show_fps()] }]
 }
 
 fn on_off(name: &'static str, note: &'static str, get: fn() -> bool, set: fn(bool)) -> Row {
@@ -121,6 +121,10 @@ fn anti_aliasing() -> Row {
         },
         |k| display::set_msaa(display::MSAA_CHOICES[k]),
     )
+}
+
+fn smooth_leaves() -> Row {
+    on_off("Smooth leaves", "Anti-aliasing for leaves and fences too (needs Anti-aliasing)", display::smooth_leaves, display::set_smooth_leaves)
 }
 
 /// Window sizes offered (those that fit the display): 4:3, 16:10, 16:9, 21:9.

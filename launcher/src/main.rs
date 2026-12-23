@@ -576,6 +576,11 @@ impl App {
                 }
             });
         });
+        let old_leaves = display::get(&dir, "SmoothLeaves").unwrap_or(1).min(1);
+        let mut leaves = old_leaves == 1;
+        row(ui, "Smooth leaves", &mut |ui| {
+            ui.checkbox(&mut leaves, "Anti-aliasing for leaves and fences too");
+        });
         let mut filter = display::get(&dir, "TextureFilter").unwrap_or(16);
         row(ui, "Textures", &mut |ui| {
             ComboBox::from_id_salt("texfilter").selected_text(game::texture_filter_name(filter)).width(220.0).show_ui(ui, |ui| {
@@ -610,6 +615,7 @@ impl App {
             ("RenderSize", size.map_or(0, |(w, h)| w << 16 | h), packed),
             ("Fullscreen", full as u32, display::get(&dir, "Fullscreen").unwrap_or(0).min(1)),
             ("ColourDepth", depth, if display::get(&dir, "ColourDepth") == Some(16) { 16 } else { 32 }),
+            ("SmoothLeaves", leaves as u32, old_leaves),
             ("Antialiasing", msaa, display::get(&dir, "Antialiasing").unwrap_or(0)),
         ];
         for (name, new, old) in changes {

@@ -16,6 +16,12 @@ pub fn env(name: &str) -> Option<String> {
     if let Ok(v) = std::env::var(format!("BW_{name}")) {
         return Some(v);
     }
+    arg(name)
+}
+
+/// A command-line option's value: `--name=value` (or `--name` alone for "1"). For whatever is
+/// new: no environment variables any more.
+pub fn arg(name: &str) -> Option<String> {
     let want = arg_name(name);
     std::env::args().skip(1).find_map(|a| match a.split_once('=') {
         Some((k, v)) if k == want => Some(v.to_string()),

@@ -15,6 +15,9 @@
 //! Antialiasing (`d3d.rs`: Direct3D's framebuffer multisampled) is REG_DWORD `Antialiasing`,
 //! the samples per pixel (0: off, default); `BW_MSAA=<samples>` overrides it.
 //!
+//! Smooth leaves (`smooth_leaves`: antialiasing also for what the alpha test cuts out) is
+//! REG_DWORD `SmoothLeaves` (default on); `--smooth-leaves=0` or `=1` overrides it.
+//!
 //! Texture filter is REG_DWORD `TextureFilter` (`texture_filter`, default 16: anisotropic
 //! 16x with mipmaps); `BW_TEXFILTER=<n>` overrides it.
 
@@ -202,6 +205,31 @@ pub fn msaa() -> u32 {
 pub fn set_msaa(samples: u32) {
     advapi32::set_value("", "Antialiasing", 4, &samples.to_le_bytes());
     MSAA.store(samples, Ordering::Relaxed);
+}
+
+static SMOOTH_LEAVES: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// Whether antialiasing also smooths what the alpha test cuts out of a triangle: leaves, fences
+/// (`cut` in `d3d.rs`; nothing without antialiasing).
+pub fn smooth_leaves() -> bool {
+    let v = SMOOTH_LEAVES.load(Ordering::Relaxed);
+    if v != u32::MAX {
+        return v != 0;
+    }
+    let on = match crate::config::arg("SMOOTH_LEAVES") {
+        Some(v) => v != "0",
+        None => advapi32::value("", "SmoothLeaves").is_none_or(|(_, d)| d.first().is_none_or(|&b| b != 0)),
+    };
+    SMOOTH_LEAVES.store(on as u32, Ordering::Relaxed);
+    on
+}
+
+/// Save the choice; used from the next picture on.
+pub fn set_smooth_leaves(on: bool) {
+    advapi32::set_value("", "SmoothLeaves", 4, &(on as u32).to_le_bytes());
+    SMOOTH_LEAVES.store(on as u32, Ordering::Relaxed);
+    // `d3d.rs` sends its states again, this one too
+    super::gl::TOUCHED.store(true, Ordering::Relaxed);
 }
 
 static TEXTURE_FILTER: AtomicU32 = AtomicU32::new(u32::MAX);
