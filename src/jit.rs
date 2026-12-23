@@ -129,8 +129,6 @@ pub fn compile_cached(
     jb.symbol("rt_rdtsc", rt::rt_rdtsc as *const u8);
     jb.symbol("rt_x87", rt::rt_x87 as *const u8);
     jb.symbol("rt_fpu_round", rt::rt_fpu_round as *const u8);
-    jb.symbol("rt_mxcsr_rz", rt::rt_mxcsr_rz as *const u8);
-    jb.symbol("rt_mxcsr_set", rt::rt_mxcsr_set as *const u8);
     jb.symbol("rt_yield", rt::rt_yield as *const u8);
     jb.symbol("rt_hook", rt::rt_hook as *const u8);
     jb.symbol("rt_poll", &rt::POLL as *const _ as *const u8);
@@ -164,8 +162,6 @@ pub fn compile_cached(
         "rt_fpu_round",
         &sig(host_cc, &[I32, F64, F64, I32], Some(F64)),
     );
-    let h_mxcsr_rz = decl("rt_mxcsr_rz", &sig(host_cc, &[], Some(I32)));
-    let h_mxcsr_set = decl("rt_mxcsr_set", &sig(host_cc, &[I32], None));
     let h_hook = decl("rt_hook", &sig(host_cc, &[ptr, I32], None));
     let d_poll = module
         .declare_data("rt_poll", Linkage::Import, true, false)
@@ -232,6 +228,7 @@ pub fn compile_cached(
             // lifting: one thread (the decoder's cache is shared)
             let mut lifted: Vec<(u32, FuncId, Function)> = Vec::with_capacity(prog.fns.len());
             let total = prog.fns.len();
+            let an = crate::lift::flow::Analysis::new(prog, code, smc, &hooked);
             for (k, (&addr, f)) in prog.fns.iter().enumerate() {
                 if k % EVERY == 0 {
                     progress(Step::Lift, k, total);
@@ -250,8 +247,6 @@ pub fn compile_cached(
                         rdtsc: module.declare_func_in_func(h_rdtsc, b.func),
                         x87: module.declare_func_in_func(h_x87, b.func),
                         fpu_round: module.declare_func_in_func(h_fpu_round, b.func),
-                        mxcsr_rz: module.declare_func_in_func(h_mxcsr_rz, b.func),
-                        mxcsr_set: module.declare_func_in_func(h_mxcsr_set, b.func),
                         yield_: module.declare_func_in_func(h_yield, b.func),
                         poll: module.declare_data_in_func(d_poll, b.func),
                         direct: module.declare_data_in_func(d_direct, b.func),
@@ -259,9 +254,9 @@ pub fn compile_cached(
                     };
                     let mut get_fn =
                         |func: &mut Function, a: u32| module.declare_func_in_func(ids[&a], func);
-                    Lifter::new(b, f, prog, smc, &refs, &mut get_fn, tcfg)
+                    Lifter::new(b, f, prog, smc, &an, &refs, &mut get_fn, tcfg)
                         .with_hooks(&hooked)
-                        .lift(code)
+                        .lift()
                 };
                 stats.instructions += f.ins.len();
                 if missing.is_empty() {

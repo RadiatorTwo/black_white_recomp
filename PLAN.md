@@ -2,6 +2,14 @@
 
 ## Done
 
+- 2026-12-23: The lifter rebuilt (CLAUDE.md, "The lifter"): floating point stays in processor
+  registers as floats, compare and jump are one, calls store only what is read later. 800x600, no
+  VSync, unlimited, each game alone, same saved game, two runs each by turns: main game 366 -> 710 fps (main
+  thread 2.67 -> 1.21 ms a picture), Creature Isle 303 -> 728 fps (3.26 -> 1.34 ms; single runs of
+  both gave 650-856 fps, 1.09-1.44 ms). The code
+  cache 261 -> 103 MB. Checked: all tests, 1500 random x87 programs against the old lifter (same
+  memory), patch 1.20's result file by file, pictures and sound level of both games, the start-up
+  videos. Open: by ear; playing longer.
 - 2026-12-22: The torches at night no longer flicker (the game shook their light at random every
   30 ms, and its edge was hard; `land::steady_torches`, both games). Main game, the village at
   night, still camera: a spot of the ground stepped 18 times a second, now 0. Creature Isle: same
@@ -164,12 +172,14 @@ may remain.
    Creature Isle ~6.0 -> ~5.7 ms (the runs differ by up to 10%; in the call tree the main game's
    filling, ~5%, and 0x878350, ~3%, are gone).
 0b. Speed, next, by the call tree (`BW_SAMPLE=tree`), us a picture, main game's village (~2430 in
-   all) / Creature Isle (~3210): water and coast 0x877210 ~105 / 0x896330 ~245; environment map
+   all) / Creature Isle (~3210): 0x877210 ~105 / 0x896330 ~245; environment map
    0x852c40 ~160; 0x840530 ~100; 0x802680 ~100; the shadows' corners 0x850900 ~80; Creature Isle:
    which object is under the mouse, 0x883d50 ~220 (a ray against every triangle of a mesh, needed
    at once: nothing for the GPU), 0x85dc10 ~170, 0x8749a0 ~145, 0x864130 ~140. The rest is spread over
-   hundreds of functions: there only better generated code helps (each call stores and loads all
-   registers and flags), a larger step in the recompiler's core.
+   hundreds of functions: there only better generated code helps. Done 2026-12-23, these numbers
+   are from before; since then the biggest are our own DrawIndexedPrimitive (~285 in both) and, far
+   behind, 0x883d50, 0x896330 (~65), 0x852c40, 0x840530 (~40). 0x877210 / 0x896330 draw no water:
+   they choose each land block's visibility, haze, coast and detail level, nothing for the GPU.
    Worst frame times: what is left is spread out (15-20 ms at 800x600: the game's own turn five
    times a second, zooming out with its new textures and detail levels); the rest of a save,
    ~140 ms, is the game's own code byte by byte.

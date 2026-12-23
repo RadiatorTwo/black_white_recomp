@@ -29,6 +29,13 @@ pub struct Guest {
 impl Guest {
     /// Recompile the snippets; snippet k is called with `call(k, ...)`.
     pub fn new(snippets: &[(&str, Snippet)]) -> Guest {
+        let g = Self::incomplete(snippets);
+        assert_eq!(g.c.stats.complete, snippets.len(), "not supported: {:?}", g.c.stats.missing);
+        g
+    }
+
+    /// As `new`; instructions that are not supported report themselves when they run.
+    pub fn incomplete(snippets: &[(&str, Snippet)]) -> Guest {
         let mut data = Vec::new();
         let mut ranges = Vec::new();
         for &(name, f) in snippets {
@@ -46,7 +53,6 @@ impl Guest {
         // code that writes its own fields is recompiled like the game's renderer
         let smc = Smc::find(&prog, &mut code, &Default::default());
         let c = compile(&prog, &smc, &mut code, &[]);
-        assert_eq!(c.stats.complete, snippets.len(), "not supported: {:?}", c.stats.missing);
         let mem = Memory::reserve();
         mem.map(TEXT, TEXT + n);
         mem.slice(TEXT, n as usize).copy_from_slice(&img.data);

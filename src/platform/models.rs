@@ -474,6 +474,7 @@ impl Models {
     pub(super) fn flush(&mut self, r: &mut Render, gl: &Context) {
         let Some(pipe) = self.pipe.take() else { return };
         if self.rows.is_empty() {
+            r.free_slots();
             return;
         }
         self.start(r, gl, &pipe, -1);

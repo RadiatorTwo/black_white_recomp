@@ -1,4 +1,4 @@
-//! Flags are computed only where a later instruction reads them (`flag_liveness`): what must
+//! Flags are computed only where a later instruction reads them (`lift::flow::live`): what must
 //! still reach its reader. Needs no game files.
 
 mod common;

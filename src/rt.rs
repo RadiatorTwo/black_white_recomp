@@ -899,38 +899,7 @@ pub enum FpuOp {
 /// truncating. The result is computed together with the sign of its rounding error, so
 /// rounding it again gives what the FPU gives in one step.
 pub extern "C" fn rt_fpu_round(op: u32, x: f64, y: f64, cw: u32) -> f64 {
-    // the caller may run with the SSE rounding set to truncate (`rt_mxcsr_rz`): our arithmetic
-    // here rounds to nearest
-    let old = mxcsr();
-    set_mxcsr(old & !0x6000);
-    let r = fpu_round(op, x, y, cw);
-    set_mxcsr(old);
-    r
-}
-
-/// The SSE control and status register.
-fn mxcsr() -> u32 {
-    let mut v = 0u32;
-    unsafe { std::arch::asm!("stmxcsr [{}]", in(reg) &mut v, options(nostack, preserves_flags)) };
-    v
-}
-
-fn set_mxcsr(v: u32) {
-    unsafe { std::arch::asm!("ldmxcsr [{}]", in(reg) &v, options(nostack, preserves_flags)) };
-}
-
-/// Generated code, before a straight run of x87 instructions under the control word 0xc7f
-/// (24 bits, truncating): SSE arithmetic truncates too, so a double result cut to 24 bits is
-/// what the FPU gives (truncating twice is truncating once). Returns the register as it was,
-/// for `rt_mxcsr_set` at the run's end.
-pub extern "C" fn rt_mxcsr_rz() -> u32 {
-    let old = mxcsr();
-    set_mxcsr(old | 0x6000);
-    old
-}
-
-pub extern "C" fn rt_mxcsr_set(v: u32) {
-    set_mxcsr(v);
+    fpu_round(op, x, y, cw)
 }
 
 fn fpu_round(op: u32, x: f64, y: f64, cw: u32) -> f64 {

@@ -16,7 +16,7 @@ fn reuse(a: &mut CodeAssembler) -> Result<(), IcedError> {
     a.mov(ebp, esp)?;
     a.sub(esp, 8)?;
     a.mov(edx, dword_ptr(ebp + 8))?;
-    // a straight run with enough arithmetic for versions of its own (`lift::rz_runs`)
+    // a straight run with enough arithmetic to keep values in registers
     a.fld(dword_ptr(edx))?;
     a.fadd(dword_ptr(edx + 16))?;
     a.fmul(dword_ptr(edx + 20))?;

@@ -1,29 +1,37 @@
 //! Lifting: one x86 function -> one Cranelift function.
 //!
 //! Registers and flags live in Cranelift variables (SSA), loaded from the `Cpu` struct on
-//! entry and stored back around calls, returns and jumps out of the function. Every
-//! instruction starts a block; a jump inside the function is a jump, a jump into another
-//! function is a tail call (`return_call`, tail calling convention), so loops that span
-//! functions do not grow the host stack. Flags nobody reads are removed by Cranelift.
+//! entry and after calls; before calls, returns and jumps out of the function those that changed
+//! and may be read there are stored back (`flow.rs` finds out which). A jump inside the function
+//! is a jump, a jump into another function is a tail call (`return_call`, tail calling
+//! convention), so loops that span functions do not grow the host stack.
+//!
+//! What is where before an instruction is `Known`. Each block is made for one such state
+//! (`Lifter::want`); a jump from another state goes over a small block that settles the difference
+//! (`Lifter::edge`, `conform`). A function whose floating point depends on the FPU's control word
+//! has two copies of its code, one for Direct3D's and one for any (`x87.rs`).
 
 use crate::discover::{Func, Program, direct_target};
-use crate::rt::Cpu;
+use crate::rt::{Cpu, EAX, EDX, ESP};
 use crate::smc::{Field, Smc};
 use cranelift_codegen::ir::{
-    self, Block, FuncRef, GlobalValue, InstBuilder, MemFlagsData, SigRef, Type, Value,
+    self, AliasRegionData, Block, FuncRef, GlobalValue, InstBuilder, MemFlagsData, SigRef, Type, Value,
     condcodes::IntCC, types::*,
 };
 use cranelift_codegen::isa::TargetFrontendConfig;
 use cranelift_frontend::{FunctionBuilder, Switch, Variable};
-use iced_x86::{ConditionCode, FlowControl, Instruction, MemorySize, Mnemonic, OpKind, Register};
-use std::collections::HashMap;
+use flow::{ALL, Analysis, CC, Flow, Inner, Kind, Known, NO_TOP, Out, Step, Steps};
+use iced_x86::{ConditionCode, FlowControl, Instruction, Mnemonic, OpKind, Register};
+use std::collections::{HashMap, HashSet};
 use std::mem::offset_of;
+use std::rc::Rc;
 
+pub mod flow;
 mod mmx;
 mod x87;
 
-/// Whether the x87 registers are cached in Cranelift values (off: every access goes to
-/// `Cpu::st`; for tests comparing the two).
+/// Whether the x87 registers are kept in Cranelift values (off: each instruction leaves them in
+/// `Cpu::st`, and all arithmetic is `rt_fpu_round`'s; for tests comparing the two).
 pub static X87_CACHE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// The guest memory's base when it is at `rt::FIXED_BASE` (0: read from `Cpu::mem`, as in the
@@ -41,8 +49,6 @@ pub struct Refs {
     pub rdtsc: FuncRef,
     pub x87: FuncRef,
     pub fpu_round: FuncRef,
-    pub mxcsr_rz: FuncRef,
-    pub mxcsr_set: FuncRef,
     pub yield_: FuncRef,
     /// the address of `rt::POLL`, a symbol (not a constant: the code is cached, and the
     /// program's statics move from run to run)
@@ -58,51 +64,6 @@ const TRAP_INT: i64 = 1;
 fn gpr_ok(r: Register) -> bool {
     r == Register::None || r.is_gpr32()
 }
-
-/// An instruction the x87 cache stays over: plain integer ones and x87 ones.
-fn plain(i: &Instruction) -> bool {
-    use Mnemonic::*;
-    matches!(
-        i.mnemonic(),
-        Mov | Movzx
-            | Movsx
-            | Lea
-            | Add
-            | Sub
-            | Adc
-            | Sbb
-            | And
-            | Or
-            | Xor
-            | Not
-            | Neg
-            | Inc
-            | Dec
-            | Cmp
-            | Test
-            | Shl
-            | Shr
-            | Sar
-            | Rol
-            | Ror
-            | Push
-            | Pop
-            | Xchg
-            | Nop
-            | Cdq
-            | Cwde
-            | Cbw
-            | Cwd
-    ) || is_setcc(i)
-        || is_cmovcc(i)
-        || x87::is_x87(i.mnemonic())
-        // MMX registers are not the cached x87 ones
-        || mmx::is_mmx(i.mnemonic())
-        || matches!(i.mnemonic(), Movd | Movq | Movntq | Emms)
-}
-
-/// x87 arithmetic in a straight run that makes it worth a version of its own (`versions`).
-const VERSION_OPS: usize = 4;
 
 /// Why an instruction cannot be lifted yet, if it cannot. Checked before any code is
 /// emitted, so an unsupported instruction becomes a clean call to `rt_unimpl`.
@@ -265,82 +226,131 @@ fn ty(size: u32) -> Type {
     }
 }
 
+/// The most instructions of a function inlined, and inlined into one function in all.
+const INLINE_MAX: usize = 24;
+/// The most instructions of a leaf function without loops inlined (`inlinable`).
+const INLINE_LEAF_MAX: usize = 40;
+const INLINE_BUDGET: usize = 600;
+
+fn mf() -> MemFlagsData {
+    MemFlagsData::new()
+}
+
+/// Which copy of a function's code, and where in it: the function or the call lifted in place
+/// (`Lifter::frames`), whether the general one (`Lifter::general`), the guest address.
+type At = (usize, bool, u32);
+
+/// The code of one function: the one being lifted, or one lifted into it at a call: no state
+/// stored and loaded around the call. POD's lighting called a 6-instruction function 31 million
+/// times a second, ~100 host instructions per call around it.
+struct Frame {
+    entry: u32,
+    steps: Rc<Steps>,
+    /// what is live before and after each step (`flow::live`)
+    into: Vec<u16>,
+    out: Vec<u16>,
+    /// the states expected, for 24 bits to nearest and in general
+    flows: [Flow; 2],
+    /// instructions reached otherwise than from the one before
+    leaders: HashSet<u32>,
+    /// targets of backward branches
+    heads: HashSet<u32>,
+    /// where its `ret` continues in the function (a call lifted in place)
+    ret: Option<u32>,
+}
+
+/// A block that settles a difference of states on the way to `to`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Way {
+    to: At,
+    from: Known,
+    /// from the general code back to the other, if the control word and the registers allow it
+    back: bool,
+}
+
+/// What the last instruction that set the flags computed: a branch right behind it tests that
+/// instead of the flags.
+#[derive(Clone, Copy)]
+enum Last {
+    /// x - y (`cmp`, `sub`)
+    Sub { x: Value, y: Value, r: Value },
+    /// a result; `logic`: with CF and OF 0
+    Value { r: Value, logic: bool },
+    /// two floats compared: the flags when a > b, a < b, a == b, unordered; which are known
+    Float { a: Value, b: Value, val: [u8; 4], known: u8 },
+}
+
+/// AH after `fnstsw ax`: what its bits `known` are when a > b, a < b, a == b, unordered.
+#[derive(Clone, Copy)]
+struct Ah {
+    a: Value,
+    b: Value,
+    known: u8,
+    val: [u8; 4],
+}
+
 pub struct Lifter<'a, 'f> {
     pub b: FunctionBuilder<'f>,
     f: &'a Func,
     prog: &'a Program,
     smc: &'a Smc,
     refs: &'a Refs,
+    an: &'a Analysis,
     get_fn: &'a mut dyn FnMut(&mut ir::Function, u32) -> FuncRef,
     fns: HashMap<u32, FuncRef>,
     cpu: Value,
     mem: Value,
+    /// how the `Cpu` is accessed, its x87 registers, and guest memory: none is another
+    regs: MemFlagsData,
+    slots: MemFlagsData,
+    guest: MemFlagsData,
     r: [Variable; 8],
     cf: Variable,
     pf: Variable,
     zf: Variable,
     sf: Variable,
     of: Variable,
-    /// x87 TOP (0..7)
-    top: Variable,
-    /// x87 status word (I16, TOP's bits not kept): in memory only across calls and exits, so
-    /// a compare's condition codes read by fnstsw and a test stay in registers, and what
-    /// nobody reads is not made
+    /// x87: the physical register that is place 0 (TOP is `base` + ST(0)'s place)
+    base: Variable,
+    /// the places' values, as doubles and as floats (`Known::f` says which)
+    std: [Variable; 8],
+    stf: [Variable; 8],
+    /// x87 status word (I16, TOP's bits not kept)
     fsw: Variable,
-    /// x87 control word (I16, in memory too) and its tests for the arithmetic (`x87::Mode`:
-    /// usual, near_or_trunc, add), see `set_fcw`
-    fcw: Variable,
-    mode_vars: [Variable; 7],
     cfg: TargetFrontendConfig,
-    blocks: HashMap<u32, Block>,
+    frames: Vec<Frame>,
+    /// the frames of the calls lifted in place, by their address
+    sites: HashMap<u32, usize>,
+    blocks: HashMap<At, Block>,
+    /// blocks to be made: the near code first, then the general one
+    todo: [Vec<At>; 2],
+    ways: HashMap<Way, Block>,
+    ways_todo: Vec<Way>,
     /// blocks that leave the function towards an address
-    exits: HashMap<u32, Block>,
-    dyn_block: Option<Block>,
-    /// mnemonics that could not be lifted (for statistics)
-    pub missing: Vec<String>,
-    /// the x87 registers in Cranelift values (see `x87::Cache`)
-    xc: x87::Cache,
-    /// instructions reached otherwise than from the one before (the cache is empty there)
-    joins: std::collections::HashSet<u32>,
-    /// while lifting a straight run's version for the control word 0xc7f (see `versions`):
-    /// the SSE control register as it was before, put back when the run ends
-    rz: Option<Value>,
-    /// while lifting a straight run's version for the usual control words (53 or 64 bits, to
-    /// nearest): x87 arithmetic is the double operation, without the other cases' branches
-    usual87: bool,
-    /// while lifting a straight run's version for 24 bits to nearest (0x07f, a renderer's):
-    /// x87 arithmetic is the double rounded to a float when that is the FPU's result (`floats`),
-    /// without reading the control word for each operation; else the general way
-    near24: bool,
-    /// the flags live after each instruction (`flag_liveness`; `ALL_FLAGS` where unknown)
-    live: HashMap<u32, u8>,
-    /// the current instruction's: a flag no later instruction reads is not computed
-    out: u8,
+    exits: HashMap<(u32, Known), Block>,
+    exits_todo: Vec<(u32, Known)>,
+    /// instructions that could not be lifted (for statistics)
+    missing: std::collections::BTreeMap<u32, String>,
     /// hooked functions (never inlined: their call goes to the hook)
-    hooked: Option<&'a std::collections::HashSet<u32>>,
-    /// small functions this one calls directly, lifted into it at each call (`inlinable`)
-    inlines: HashMap<u32, Inline<'a>>,
-    /// while lifting an inlined function: where its `ret` continues (the call's next)
-    inline_ret: Option<Block>,
-    /// instructions inlined into this function so far (`INLINE_BUDGET`)
-    inlined: usize,
-}
+    hooked: Option<&'a HashSet<u32>>,
+    /// `X87_CACHE`
+    cached: bool,
 
-/// A small function lifted into its callers (`Lifter::inline_call`): no state stored and
-/// loaded around the call. POD's lighting called a 6-instruction function 31 million times a
-/// second, ~100 host instructions per call around it.
-struct Inline<'a> {
-    f: &'a Func,
-    ins: Vec<Instruction>,
-    live: HashMap<u32, u8>,
-    joins: std::collections::HashSet<u32>,
-    heads: std::collections::HashSet<u32>,
+    // where we are
+    frame: usize,
+    general: bool,
+    k: Known,
+    /// the current instruction, and what is live after it: a flag no later instruction reads is
+    /// not computed
+    ip: u32,
+    out: u16,
+    /// `Steps::keep`
+    keep_popped: bool,
+    last: Option<Last>,
+    /// the FPU's last compare
+    status: Option<(Value, Value)>,
+    ah: Option<Ah>,
 }
-
-/// The most instructions of a function inlined, and inlined into one function in all.
-const INLINE_MAX: usize = 24;
-/// The most instructions of a leaf function without loops inlined (`inlinable`).
-const INLINE_LEAF_MAX: usize = 40;
 
 /// Whether the instructions `ins` (a function, every jump inside it) can run in a loop: a
 /// backward jump alone is no loop (_ftol jumps back into a part that returns).
@@ -389,93 +399,85 @@ fn has_cycle(ins: &[Instruction]) -> bool {
     }
     false
 }
-const INLINE_BUDGET: usize = 600;
-
-fn mf() -> MemFlagsData {
-    MemFlagsData::new()
-}
 
 impl<'a, 'f> Lifter<'a, 'f> {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         mut b: FunctionBuilder<'f>,
         f: &'a Func,
         prog: &'a Program,
         smc: &'a Smc,
+        an: &'a Analysis,
         refs: &'a Refs,
         get_fn: &'a mut dyn FnMut(&mut ir::Function, u32) -> FuncRef,
         cfg: TargetFrontendConfig,
     ) -> Self {
+        assert!(smc.variants.is_empty(), "rewritten instructions are not lifted");
         let entry = b.create_block();
         b.append_block_params_for_function_params(entry);
         b.switch_to_block(entry);
         let cpu = b.block_params(entry)[0];
+        let mut region = |id: u32, description: &'static str| {
+            let r = b.func.dfg.alias_regions.insert(AliasRegionData { user_id: id, description: description.into() });
+            mf().with_alias_region(Some(r))
+        };
+        let regs = region(1, "cpu").with_notrap();
+        let slots = region(2, "x87").with_notrap();
+        let guest = region(3, "guest");
         let mem = match FIXED_BASE.load(std::sync::atomic::Ordering::Relaxed) {
-            0 => b.ins().load(I64, mf(), cpu, offset_of!(Cpu, mem) as i32),
+            0 => b.ins().load(I64, regs, cpu, offset_of!(Cpu, mem) as i32),
             base => b.ins().iconst(I64, base as i64),
         };
-        let r = std::array::from_fn(|_| b.declare_var(I32));
-        let (cf, pf, zf, sf, of) = (
-            b.declare_var(I8),
-            b.declare_var(I8),
-            b.declare_var(I8),
-            b.declare_var(I8),
-            b.declare_var(I8),
-        );
-        let top = b.declare_var(I32);
-        let fsw = b.declare_var(I16);
-        let fcw = b.declare_var(I16);
-        let mode_vars = [
-            b.declare_var(I8),
-            b.declare_var(I8),
-            b.declare_var(I64),
-            b.declare_var(I8),
-            b.declare_var(I8),
-            b.declare_var(I8),
-            b.declare_var(I64),
-        ];
-        let mut l = Lifter {
-            b,
+        Lifter {
             f,
             prog,
             smc,
             refs,
+            an,
             get_fn,
             fns: HashMap::new(),
             cpu,
             mem,
-            r,
-            cf,
-            pf,
-            zf,
-            sf,
-            of,
-            top,
-            fsw,
-            fcw,
-            mode_vars,
+            regs,
+            slots,
+            guest,
+            r: std::array::from_fn(|_| b.declare_var(I32)),
+            cf: b.declare_var(I8),
+            pf: b.declare_var(I8),
+            zf: b.declare_var(I8),
+            sf: b.declare_var(I8),
+            of: b.declare_var(I8),
+            base: b.declare_var(I32),
+            std: std::array::from_fn(|_| b.declare_var(F64)),
+            stf: std::array::from_fn(|_| b.declare_var(F32)),
+            fsw: b.declare_var(I16),
             cfg,
+            frames: Vec::new(),
+            sites: HashMap::new(),
             blocks: HashMap::new(),
+            todo: Default::default(),
+            ways: HashMap::new(),
+            ways_todo: Vec::new(),
             exits: HashMap::new(),
-            dyn_block: None,
-            missing: Vec::new(),
-            xc: x87::Cache::default(),
-            joins: std::collections::HashSet::new(),
-            rz: None,
-            usual87: false,
-            near24: false,
-            live: HashMap::new(),
-            out: ALL_FLAGS,
+            exits_todo: Vec::new(),
+            missing: Default::default(),
             hooked: None,
-            inlines: HashMap::new(),
-            inline_ret: None,
-            inlined: 0,
-        };
-        l.load_state();
-        l
+            cached: X87_CACHE.load(std::sync::atomic::Ordering::Relaxed),
+            frame: 0,
+            general: false,
+            k: Known::default(),
+            ip: f.entry,
+            out: ALL,
+            keep_popped: false,
+            last: None,
+            status: None,
+            ah: None,
+            b,
+        }
     }
 
     /// The hooked functions' addresses: calls to them are never inlined.
-    pub fn with_hooks(mut self, hooked: &'a std::collections::HashSet<u32>) -> Self {
+    pub fn with_hooks(mut self, hooked: &'a HashSet<u32>) -> Self {
         self.hooked = Some(hooked);
         self
     }
@@ -491,59 +493,59 @@ impl<'a, 'f> Lifter<'a, 'f> {
         ]
     }
 
-    fn load_state(&mut self) {
-        for k in 0..8 {
-            let v = self
-                .b
-                .ins()
-                .load(I32, mf(), self.cpu, (offset_of!(Cpu, r) + 4 * k) as i32);
+    /// Registers read from the `Cpu` (what nothing reads later, Cranelift leaves out).
+    fn load_regs(&mut self, set: u8) {
+        for k in (0..8).filter(|k| set & 1 << k != 0) {
+            let v = self.b.ins().load(I32, self.regs, self.cpu, (offset_of!(Cpu, r) + 4 * k) as i32);
             self.b.def_var(self.r[k], v);
         }
+        self.k.regs &= !set;
+        if set & 1 != 0 {
+            self.ah = None;
+        }
+    }
+    /// Registers written to the `Cpu`, those of the set it lacks.
+    fn store_regs(&mut self, set: u8) {
+        for k in (0..8).filter(|k| set & self.k.regs & 1 << k != 0) {
+            let v = self.b.use_var(self.r[k]);
+            self.b.ins().store(self.regs, v, self.cpu, (offset_of!(Cpu, r) + 4 * k) as i32);
+        }
+    }
+    fn load_flags(&mut self) {
         for (var, off) in self.flag_vars() {
-            let v = self.b.ins().load(I8, mf(), self.cpu, off as i32);
+            let v = self.b.ins().load(I8, self.regs, self.cpu, off as i32);
             self.b.def_var(var, v);
         }
-        let t = self
-            .b
-            .ins()
-            .load(I32, mf(), self.cpu, offset_of!(Cpu, top) as i32);
-        self.b.def_var(self.top, t);
-        // TOP read anew: a cached run's later TOPs from this one
-        self.xc.base = None;
-        let sw = self
-            .b
-            .ins()
-            .load(I16, mf(), self.cpu, offset_of!(Cpu, fsw) as i32);
-        self.b.def_var(self.fsw, sw);
-        // (left out where nothing reads it)
-        let cw = self.b.ins().load(
-            I16,
-            mf().with_notrap(),
-            self.cpu,
-            offset_of!(Cpu, fcw) as i32,
-        );
-        self.set_fcw(cw);
+        self.k.flags &= CC as u8;
+        self.last = None;
+    }
+    fn store_flags(&mut self, set: u8) {
+        for (k, (var, off)) in self.flag_vars().into_iter().enumerate() {
+            if set & self.k.flags & 1 << k != 0 {
+                let v = self.b.use_var(var);
+                self.b.ins().store(self.regs, v, self.cpu, off as i32);
+            }
+        }
     }
 
-    fn store_state(&mut self) {
-        for k in 0..8 {
-            let v = self.b.use_var(self.r[k]);
-            self.b
-                .ins()
-                .store(mf(), v, self.cpu, (offset_of!(Cpu, r) + 4 * k) as i32);
+    /// Everything the `Cpu` lacks, of the registers and flags only what is `live`.
+    fn sync(&mut self, live: u16) {
+        self.store_places(self.k.st);
+        self.store_top(self.k.d);
+        self.store_regs((live >> 8) as u8);
+        self.store_flags(live as u8);
+        if live & CC != 0 {
+            self.store_cc();
         }
-        for (var, off) in self.flag_vars() {
-            let v = self.b.use_var(var);
-            self.b.ins().store(mf(), v, self.cpu, off as i32);
-        }
-        let t = self.b.use_var(self.top);
-        self.b
-            .ins()
-            .store(mf(), t, self.cpu, offset_of!(Cpu, top) as i32);
-        let sw = self.b.use_var(self.fsw);
-        self.b
-            .ins()
-            .store(mf(), sw, self.cpu, offset_of!(Cpu, fsw) as i32);
+        self.k.regs = 0;
+        self.k.flags = 0;
+    }
+    /// The registers and flags read from the `Cpu`, ST(0) being the place `d`.
+    fn reload(&mut self, d: u8) {
+        self.load_regs(0xff);
+        self.load_flags();
+        self.load_top(d);
+        self.load_cc();
     }
 
     fn reg(&mut self, k: usize) -> Value {
@@ -551,6 +553,10 @@ impl<'a, 'f> Lifter<'a, 'f> {
     }
     fn set_reg(&mut self, k: usize, v: Value) {
         self.b.def_var(self.r[k], v);
+        self.k.regs |= 1 << k;
+        if k == EAX {
+            self.ah = None;
+        }
     }
     fn iconst(&mut self, t: Type, v: i64) -> Value {
         self.b.ins().iconst(t, v)
@@ -558,27 +564,36 @@ impl<'a, 'f> Lifter<'a, 'f> {
     fn flag(&mut self, v: Variable) -> Value {
         self.b.use_var(v)
     }
-    /// The bit of a flag variable in a flag set (`flag_liveness`).
+    /// The bit of a flag variable in a flag set.
     fn flag_bit(&self, var: Variable) -> u8 {
-        [self.cf, self.pf, self.zf, self.sf, self.of]
-            .iter()
-            .position(|&v| v == var)
-            .map_or(ALL_FLAGS, |k| 1 << k)
+        [self.cf, self.pf, self.zf, self.sf, self.of].iter().position(|&v| v == var).map_or(0, |k| 1 << k)
     }
-    /// A flag no later instruction reads becomes 0 (left as it was, the old value stayed
-    /// alive across the function and the code was slower).
+    /// A flag no later instruction reads is left as it was.
     fn set_flag(&mut self, var: Variable, v: Value) {
-        let v = match self.out & self.flag_bit(var) {
-            0 => self.iconst(I8, 0),
-            _ => v,
-        };
-        self.b.def_var(var, v);
+        self.last = None;
+        let bit = self.flag_bit(var);
+        if self.out as u8 & bit != 0 {
+            self.b.def_var(var, v);
+            self.k.flags |= bit;
+        }
     }
     fn zero_flags(&mut self, vars: &[Variable]) {
         let z = self.iconst(I8, 0);
         for &v in vars {
             self.set_flag(v, z);
         }
+    }
+    /// The flags `known` after a and b were compared by the FPU: `val` when a > b, a < b, a == b,
+    /// unordered.
+    fn set_compared(&mut self, a: Value, b: Value, val: [u8; 4], known: u8) {
+        for (var, _) in self.flag_vars() {
+            let bit = self.flag_bit(var);
+            if known & self.out as u8 & bit != 0 {
+                let v = self.truth(a, b, val.map(|v| v & bit != 0));
+                self.set_flag(var, v);
+            }
+        }
+        self.last = Some(Last::Float { a, b, val, known });
     }
 
     // ---- memory ----------------------------------------------------------------------------
@@ -588,11 +603,11 @@ impl<'a, 'f> Lifter<'a, 'f> {
     }
     fn load(&mut self, a: Value, size: u32) -> Value {
         let p = self.host(a);
-        self.b.ins().load(ty(size), mf(), p, 0)
+        self.b.ins().load(ty(size), self.guest, p, 0)
     }
     fn store(&mut self, a: Value, v: Value) {
         let p = self.host(a);
-        self.b.ins().store(mf(), v, p, 0);
+        self.b.ins().store(self.guest, v, p, 0);
     }
 
     /// The effective address of the instruction's memory operand (guest address, i32).
@@ -738,25 +753,40 @@ impl<'a, 'f> Lifter<'a, 'f> {
     }
 
     fn set_zsp(&mut self, r: Value) {
-        let z = self.b.ins().icmp_imm_u(IntCC::Equal, r, 0);
-        let s = self.msb(r);
-        let lo = if self.b.func.dfg.value_type(r) == I8 {
-            r
-        } else {
-            self.b.ins().ireduce(I8, r)
-        };
-        let n = self.b.ins().popcnt(lo);
-        let n = self.b.ins().band_imm_u(n, 1);
-        let p = self.b.ins().icmp_imm_u(IntCC::Equal, n, 0);
-        self.set_flag(self.zf, z);
-        self.set_flag(self.sf, s);
-        self.set_flag(self.pf, p);
+        let live = |l: &Self, v: Variable| l.out as u8 & l.flag_bit(v) != 0;
+        self.last = None;
+        if live(self, self.zf) {
+            let z = self.b.ins().icmp_imm_u(IntCC::Equal, r, 0);
+            self.set_flag(self.zf, z);
+        }
+        if live(self, self.sf) {
+            let s = self.msb(r);
+            self.set_flag(self.sf, s);
+        }
+        if live(self, self.pf) {
+            let lo = if self.b.func.dfg.value_type(r) == I8 { r } else { self.b.ins().ireduce(I8, r) };
+            let n = self.b.ins().popcnt(lo);
+            let n = self.b.ins().band_imm_u(n, 1);
+            let p = self.b.ins().icmp_imm_u(IntCC::Equal, n, 0);
+            self.set_flag(self.pf, p);
+        }
     }
 
     fn cond(&mut self, cc: ConditionCode) -> Value {
+        match self.cond2(cc) {
+            (v, false) => v,
+            (v, true) => self.b.ins().bxor_imm_u(v, 1),
+        }
+    }
+
+    /// A condition as a value, and whether it is met when that is 0.
+    fn cond2(&mut self, cc: ConditionCode) -> (Value, bool) {
         use ConditionCode as C;
+        if let Some(v) = self.cond_last(cc) {
+            return (v, false);
+        }
         let (cf, pf, zf, sf, of) = (self.cf, self.pf, self.zf, self.sf, self.of);
-        let (v, negate) = match cc {
+        match cc {
             C::o | C::no => (self.flag(of), cc == C::no),
             C::b | C::ae => (self.flag(cf), cc == C::ae),
             C::e | C::ne => (self.flag(zf), cc == C::ne),
@@ -776,15 +806,88 @@ impl<'a, 'f> Lifter<'a, 'f> {
                 (self.b.ins().bor(z, x), cc == C::g)
             }
             C::None => panic!("no condition"),
-        };
-        if negate {
-            self.b.ins().bxor_imm_u(v, 1)
-        } else {
-            v
         }
     }
 
-    // ---- control flow --------------------------------------------------------------------------
+    /// A condition from what the instruction that set the flags computed (`Last`), if it can be.
+    fn cond_last(&mut self, cc: ConditionCode) -> Option<Value> {
+        use ConditionCode as C;
+        match self.last? {
+            Last::Sub { x, y, r } => {
+                let c = match cc {
+                    C::b => IntCC::UnsignedLessThan,
+                    C::ae => IntCC::UnsignedGreaterThanOrEqual,
+                    C::e => IntCC::Equal,
+                    C::ne => IntCC::NotEqual,
+                    C::be => IntCC::UnsignedLessThanOrEqual,
+                    C::a => IntCC::UnsignedGreaterThan,
+                    C::l => IntCC::SignedLessThan,
+                    C::ge => IntCC::SignedGreaterThanOrEqual,
+                    C::le => IntCC::SignedLessThanOrEqual,
+                    C::g => IntCC::SignedGreaterThan,
+                    C::s => return Some(self.msb(r)),
+                    C::ns => return Some(self.b.ins().icmp_imm_u(IntCC::SignedGreaterThanOrEqual, r, 0)),
+                    _ => return None,
+                };
+                Some(self.b.ins().icmp(c, x, y))
+            }
+            Last::Value { r, logic } => {
+                let c = match cc {
+                    C::e => IntCC::Equal,
+                    C::ne => IntCC::NotEqual,
+                    C::s => IntCC::SignedLessThan,
+                    C::ns => IntCC::SignedGreaterThanOrEqual,
+                    C::be if logic => IntCC::Equal,
+                    C::a if logic => IntCC::NotEqual,
+                    C::l if logic => IntCC::SignedLessThan,
+                    C::ge if logic => IntCC::SignedGreaterThanOrEqual,
+                    C::le if logic => IntCC::SignedLessThanOrEqual,
+                    C::g if logic => IntCC::SignedGreaterThan,
+                    _ => return None,
+                };
+                Some(self.b.ins().icmp_imm_u(c, r, 0))
+            }
+            Last::Float { a, b, val, known } => {
+                let needs = match cc {
+                    C::o | C::no => 16,
+                    C::b | C::ae => 1,
+                    C::e | C::ne => 4,
+                    C::s | C::ns => 8,
+                    C::p | C::np => 2,
+                    C::be | C::a => 5,
+                    C::l | C::ge => 24,
+                    _ => 28,
+                };
+                if needs & !known != 0 {
+                    return None;
+                }
+                let t = val.map(|v| {
+                    let on = |bit: u8| v & bit != 0;
+                    match cc {
+                        C::o => on(16),
+                        C::no => !on(16),
+                        C::b => on(1),
+                        C::ae => !on(1),
+                        C::e => on(4),
+                        C::ne => !on(4),
+                        C::s => on(8),
+                        C::ns => !on(8),
+                        C::p => on(2),
+                        C::np => !on(2),
+                        C::be => on(1) || on(4),
+                        C::a => !on(1) && !on(4),
+                        C::l => on(8) != on(16),
+                        C::ge => on(8) == on(16),
+                        C::le => on(4) || on(8) != on(16),
+                        _ => !on(4) && on(8) == on(16),
+                    }
+                });
+                Some(self.truth(a, b, t))
+            }
+        }
+    }
+
+    // ---- control flow ------------------------------------------------------------------------
     fn guest_fn(&mut self, addr: u32) -> FuncRef {
         if let Some(&r) = self.fns.get(&addr) {
             return r;
@@ -795,16 +898,14 @@ impl<'a, 'f> Lifter<'a, 'f> {
     }
 
     /// Leave the function towards `tgt`: a tail call to a function, or through dispatch.
-    fn exit_to(&mut self, tgt: Value, known: Option<u32>) {
-        self.store_state();
+    fn exit_to(&mut self, tgt: Value, known: Option<u32>, live: u16) {
+        self.sync(live);
         if let Some(t) = known.filter(|t| self.prog.fns.contains_key(t)) {
             let f = self.guest_fn(t);
             self.b.ins().return_call(f, &[self.cpu]);
         } else {
             let fp = self.lookup(tgt);
-            self.b
-                .ins()
-                .return_call_indirect(self.refs.guest_sig, fp, &[self.cpu]);
+            self.b.ins().return_call_indirect(self.refs.guest_sig, fp, &[self.cpu]);
         }
     }
 
@@ -835,47 +936,138 @@ impl<'a, 'f> Lifter<'a, 'f> {
         self.b.block_params(on)[0]
     }
 
-    /// The block that continues at `tgt`: the instruction's own block inside the function,
-    /// or a new block that leaves the function.
-    fn target_block(&mut self, tgt: u32) -> Block {
-        if self.f.inside(tgt) {
-            if let Some(&b) = self.blocks.get(&tgt) {
-                return b;
-            }
+    /// The state the block at an instruction is made for.
+    fn want(&self, (frame, general, a): At) -> Known {
+        let fr = &self.frames[frame];
+        let k = fr.flows[general as usize].at[fr.steps.at[&a]].unwrap_or_default();
+        if self.cached {
+            return k;
         }
-        // filled at the end: Cranelift wants a block finished before switching away
-        if let Some(&b) = self.exits.get(&tgt) {
+        Known { mt: k.d, ok: 0, st: 0, f: 0, near: false, ..k }
+    }
+
+    /// The block at an instruction (made later if it is new).
+    fn block(&mut self, at: At) -> Block {
+        if let Some(&b) = self.blocks.get(&at) {
             return b;
         }
-        let blk = self.b.create_block();
-        self.exits.insert(tgt, blk);
-        blk
+        let b = self.b.create_block();
+        if at.1 && self.cached {
+            self.b.set_cold_block(b);
+        }
+        self.blocks.insert(at, b);
+        self.todo[at.1 as usize].push(at);
+        b
+    }
+
+    /// Where a jump from here to the guest address `tgt` goes: the instruction's block, one that
+    /// settles what differs on the way there, or one that leaves the function.
+    fn edge(&mut self, tgt: u32) -> Block {
+        let fr = &self.frames[self.frame];
+        if fr.steps.at.contains_key(&tgt) {
+            // a loop's next pass may go on with the floats' code
+            if self.general && self.cached && fr.flows[0].modes && fr.heads.contains(&tgt) {
+                return self.way(Way { to: (self.frame, false, tgt), from: self.k, back: true });
+            }
+            return self.edge_to(self.general, tgt);
+        }
+        let key = (tgt, self.k);
+        if let Some(&b) = self.exits.get(&key) {
+            return b;
+        }
+        let b = self.b.create_block();
+        self.exits.insert(key, b);
+        self.exits_todo.push(key);
+        b
+    }
+    fn edge_to(&mut self, general: bool, tgt: u32) -> Block {
+        let to = (self.frame, general, tgt);
+        let (k, w) = (self.k, self.want(to));
+        let fits = k.d == w.d
+            && (w.mt == NO_TOP || w.mt == k.mt)
+            && w.ok & !k.ok == 0
+            && (k.f ^ w.f) & w.ok == 0
+            && k.st & !w.st == 0
+            && k.regs & !w.regs == 0
+            && k.flags & !w.flags == 0
+            && (k.near || !w.near);
+        if fits {
+            return self.block(to);
+        }
+        self.way(Way { to, from: self.k, back: false })
+    }
+    fn way(&mut self, w: Way) -> Block {
+        if let Some(&b) = self.ways.get(&w) {
+            return b;
+        }
+        let b = self.b.create_block();
+        if self.cached && (w.to.1 || w.back) {
+            self.b.set_cold_block(b);
+        }
+        self.ways.insert(w, b);
+        self.ways_todo.push(w);
+        b
+    }
+
+    /// Makes the state the one expected at `to`, and goes there. A register that is no float's
+    /// value where one is expected, or another control word: to the general code there instead.
+    fn conform(&mut self, to: At, back: bool) {
+        let w = self.want(to);
+        let tgt = to.2;
+        if back {
+            let fail = self.edge_to(true, tgt);
+            self.test_near(fail);
+        }
+        if self.k.d != w.d {
+            self.rebase(w.d);
+        }
+        self.store_places(self.k.st & !w.st);
+        if w.mt != NO_TOP {
+            self.store_top(w.mt);
+        }
+        self.store_regs(!w.regs);
+        self.store_flags(!w.flags);
+        if !w.flags & CC as u8 != 0 {
+            self.store_cc();
+        }
+        self.k.regs &= w.regs;
+        self.k.flags &= w.flags;
+        if w.near && !self.k.near {
+            let fail = self.edge_to(true, tgt);
+            self.test_near(fail);
+        }
+        for p in (0..8).filter(|p| w.ok & 1 << p != 0) {
+            let bit = 1u8 << p;
+            if self.k.ok & bit == 0 {
+                self.load_place(p);
+            }
+            match (self.k.f & bit != 0, w.f & bit != 0) {
+                (true, false) => {
+                    let v = self.b.use_var(self.stf[p as usize]);
+                    let v = self.b.ins().fpromote(F64, v);
+                    self.b.def_var(self.std[p as usize], v);
+                    self.k.f &= !bit;
+                }
+                (false, true) => {
+                    let fail = self.edge_to(true, tgt);
+                    self.to_single(p, fail);
+                }
+                _ => {}
+            }
+        }
+        let b = self.block(to);
+        self.b.ins().jump(b, &[]);
     }
 
     fn goto(&mut self, tgt: u32) {
-        let blk = self.target_block(tgt);
-        self.b.ins().jump(blk, &[]);
+        let b = self.edge(tgt);
+        self.b.ins().jump(b, &[]);
     }
 
-    fn branch(&mut self, c: Value, tgt: u32, next: u32) {
-        let (t, n) = (self.target_block(tgt), self.target_block(next));
-        self.b.ins().brif(c, t, &[], n, &[]);
-    }
-
-    /// Jump to a target only known at run time, through the function's one shared switch.
-    fn jump_dyn(&mut self, t: Value) {
-        let blk = *self.dyn_block.get_or_insert_with(|| {
-            let b = self.b.create_block();
-            self.b.append_block_param(b, I32);
-            b
-        });
-        self.b.ins().jump(blk, &[t.into()]);
-    }
-
-    /// A function lifted into its callers, if it may be (`Inline`): small, not hooked, not
+    /// Whether the function at `t` may be lifted into its callers: small, not hooked, not
     /// rewritten at run time, no jump tables, every jump and fall-through inside itself (it
     /// leaves only by `ret`), apart from this function.
-    fn inlinable(&self, code: &mut crate::discover::Code, t: u32) -> Option<Inline<'a>> {
+    fn inlinable(&self, t: u32) -> Option<Rc<Steps>> {
         let f = self.prog.fns.get(&t)?;
         let caller = self.f;
         if t == caller.entry
@@ -886,171 +1078,97 @@ impl<'a, 'f> Lifter<'a, 'f> {
         {
             return None;
         }
-        let mut ins = Vec::with_capacity(f.ins.len());
-        let mut rets = 0;
-        // over INLINE_MAX, up to INLINE_LEAF_MAX: only a leaf without loops (the C runtime's
-        // _ftol, 34 instructions, ~5% of B&W's world in its call's round trip)
+        // over INLINE_MAX, up to INLINE_LEAF_MAX: only a leaf without loops
+        // (BW_NO_LEAF_INLINE=1: none; A/B, the code cache does not know it)
         let leaf_only = f.ins.len() > INLINE_MAX;
-        // BW_NO_LEAF_INLINE=1: only up to INLINE_MAX (A/B; the code cache does not know it)
         if leaf_only && crate::config::env("NO_LEAF_INLINE").is_some() {
             return None;
         }
-        for &a in &f.ins {
-            let i = code.at(a)?;
-            if leaf_only && matches!(i.flow_control(), FlowControl::Call | FlowControl::IndirectCall) {
-                return None;
-            }
-            // an unsupported instruction becomes the same call to `rt_unimpl` as in its function
-            // (only if lifting it would be the trouble: no SMC fields)
+        let steps = self.an.steps.get(&t)?;
+        let mut rets = 0;
+        for s in &steps.v {
+            let a = s.i.ip32();
             if self.smc.imm.contains_key(&a)
                 || self.smc.disp.contains_key(&a)
-                || self.smc.variants.contains_key(&a)
+                || (leaf_only && matches!(s.kind, Kind::Call(_)))
             {
                 return None;
             }
-            let next_in = f.ins.contains(&i.next_ip32());
-            let ok = match i.flow_control() {
-                FlowControl::Next | FlowControl::Call | FlowControl::IndirectCall => next_in,
-                FlowControl::ConditionalBranch => {
-                    next_in && direct_target(&i).is_some_and(|d| f.ins.contains(&d))
-                }
-                FlowControl::UnconditionalBranch => {
-                    direct_target(&i).is_some_and(|d| f.ins.contains(&d))
-                }
-                FlowControl::Return => {
-                    rets += 1;
-                    true
-                }
-                _ => false,
-            };
-            if !ok {
-                return None;
+            match s.out {
+                Out::No => {}
+                Out::Ret => rets += 1,
+                // an unsupported instruction becomes the same call to `rt_unimpl` as in its function
+                Out::Unknown if unsupported(&s.i).is_some() => {}
+                _ => return None,
             }
-            ins.push(i);
         }
-        if rets == 0 || (leaf_only && has_cycle(&ins)) {
+        if rets == 0 || (leaf_only && has_cycle(&steps.v.iter().map(|s| s.i).collect::<Vec<_>>())) {
             return None;
         }
-        let addrs: Vec<u32> = f.ins.iter().copied().collect();
-        let live = if crate::config::env("FLAGS_ALL").is_none() {
-            flag_liveness(code, &addrs)
-        } else {
-            HashMap::new()
-        };
-        let mut joins: std::collections::HashSet<u32> = ins
-            .iter()
-            .filter_map(|i| direct_target(i).filter(|&d| f.inside(d)))
-            .collect();
-        joins.insert(f.entry);
-        for w in ins.windows(2) {
-            if w[0].next_ip32() != w[1].ip32() {
-                joins.insert(w[0].next_ip32());
-                joins.insert(w[1].ip32());
-            }
-        }
-        let heads = ins
-            .iter()
-            .filter_map(|i| direct_target(i).filter(|&d| d <= i.ip32() && f.inside(d)))
-            .collect();
-        Some(Inline {
-            f,
-            ins,
-            live,
-            joins,
-            heads,
-        })
+        Some(steps.clone())
     }
 
-    /// Whether a direct call to `t` is lifted as its function's code here.
-    fn can_inline(&self, t: u32) -> bool {
-        self.inline_ret.is_none()
-            && self
-                .inlines
-                .get(&t)
-                .is_some_and(|inl| self.inlined + inl.ins.len() <= INLINE_BUDGET)
-    }
-
-    /// `call t` with `t`'s code lifted here: the return address pushed as by the call, its
-    /// `ret` a jump to the call's next instruction. The registers, flags and x87 stay in their
-    /// variables (nothing stored, loaded or tested around it).
-    fn inline_call(&mut self, i: &Instruction, t: u32) {
-        let inl = self.inlines.remove(&t).unwrap();
-        self.inlined += inl.ins.len();
+    /// `call t` with `t`'s code lifted here (`frames[site]`): the return address pushed as by the
+    /// call, its `ret` a jump to the call's next instruction. The registers, flags and x87 stay in
+    /// their variables (nothing stored, loaded or tested around it).
+    fn inline_call(&mut self, i: &Instruction, site: usize) {
         let ret = self.iconst(I32, i.next_ip32() as i64);
         self.push32(ret);
+        let t = self.frames[site].entry;
+        self.count(t);
+        let caller = std::mem::replace(&mut self.frame, site);
+        let b = self.edge_to(self.general, t);
+        self.frame = caller;
+        self.b.ins().jump(b, &[]);
+    }
+
+    /// `BW_COUNT`: one call of the function at `t` more.
+    fn count(&mut self, t: u32) {
         if crate::rt::count_file().is_some() {
-            let ptr = self.cfg.pointer_type();
-            let at = self
-                .b
-                .ins()
-                .iconst(ptr, crate::rt::counter(t) as *const _ as i64);
+            let at = self.iconst(self.cfg.pointer_type(), crate::rt::counter(t) as *const _ as i64);
             let n = self.b.ins().load(I32, mf(), at, 0);
             let n = self.b.ins().iadd_imm_u(n, 1);
             self.b.ins().store(mf(), n, at, 0);
         }
-        let cont = self.target_block(i.next_ip32());
-        let blocks: HashMap<u32, Block> = inl
-            .ins
-            .iter()
-            .map(|i| (i.ip32(), self.b.create_block()))
-            .collect();
-        let entry = blocks[&t];
-        self.b.ins().jump(entry, &[]);
-        let f = std::mem::replace(&mut self.f, inl.f);
-        let blocks = std::mem::replace(&mut self.blocks, blocks);
-        let exits = std::mem::take(&mut self.exits);
-        let live = std::mem::replace(&mut self.live, inl.live.clone());
-        let joins = std::mem::replace(&mut self.joins, inl.joins.clone());
-        self.inline_ret = Some(cont);
-        for ci in &inl.ins {
-            let blk = self.blocks[&ci.ip32()];
-            self.b.switch_to_block(blk);
-            if inl.heads.contains(&ci.ip32()) {
-                self.poll();
-            }
-            self.emit(ci);
-        }
-        self.inline_ret = None;
-        self.f = f;
-        self.blocks = blocks;
-        let inner = std::mem::replace(&mut self.exits, exits);
-        assert!(inner.is_empty(), "an inlined function left by a jump");
-        self.live = live;
-        self.joins = joins;
-        // the call's next instruction is reached from the inlined `ret`s (the cache is empty)
-        self.b
-            .set_srcloc(cranelift_codegen::ir::SourceLoc::new(i.ip32()));
-        self.inlines.insert(t, inl);
     }
 
-    fn call_to(&mut self, i: &Instruction, tgt: Value, known: Option<u32>) {
-        let ret = self.iconst(I32, i.next_ip32() as i64);
+    fn call_to(&mut self, step: &Step, tgt: Value, known: Option<u32>, live: u16) {
+        let next = step.i.next_ip32();
+        let ret = self.iconst(I32, next as i64);
         self.push32(ret);
-        self.store_state();
+        let steps = self.frames[self.frame].steps.clone();
+        let (net, single) = flow::effect(&steps, step, known, self.k.d, &self.an.sums);
+        let single = single && !self.general && self.cached;
+        self.sync(live);
         if let Some(t) = known.filter(|t| self.prog.fns.contains_key(t)) {
             let f = self.guest_fn(t);
             self.b.ins().call(f, &[self.cpu]);
         } else {
             let fp = self.lookup(tgt);
-            self.b
-                .ins()
-                .call_indirect(self.refs.guest_sig, fp, &[self.cpu]);
+            self.b.ins().call_indirect(self.refs.guest_sig, fp, &[self.cpu]);
         }
-        self.load_state();
         // an event handler asked to stop: return all the way out
-        let stop = self
-            .b
-            .ins()
-            .load(I32, mf(), self.cpu, offset_of!(Cpu, stop) as i32);
+        let stop = self.b.ins().load(I32, self.regs, self.cpu, offset_of!(Cpu, stop) as i32);
         let (out, on) = (self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(out);
         self.b.ins().brif(stop, out, &[], on, &[]);
         self.b.switch_to_block(out);
         self.b.ins().return_(&[]);
         self.b.switch_to_block(on);
+        self.k = flow::after_call(self.k, net, false);
+        self.reload(self.k.d);
+        if net == 7 {
+            let d = self.k.d;
+            self.load_place(d);
+            if single && steps.at.contains_key(&next) {
+                let fail = self.edge_to(true, next);
+                self.to_single(d, fail);
+            }
+        }
     }
 
     fn trap(&mut self, addr: u32, kind: i64) {
-        self.store_state();
+        self.sync(ALL);
         let (a, k) = (self.iconst(I32, addr as i64), self.iconst(I32, kind));
         self.b.ins().call(self.refs.trap, &[self.cpu, a, k]);
         self.b.ins().return_(&[]);
@@ -1106,7 +1224,10 @@ impl<'a, 'f> Lifter<'a, 'f> {
             .load(I8, mf(), self.cpu, offset_of!(Cpu, df) as i32);
         self.b.ins().brif(df, back, &[], head, &[]);
         self.b.switch_to_block(back);
-        self.helper(self.refs.string, Some(op));
+        // (this way only: what is known stays as it is on the other)
+        let known = self.k;
+        self.helper(self.refs.string, Some(op), 0b1100_0011);
+        self.k = known;
         self.b.ins().jump(done, &[]);
         self.b.switch_to_block(head);
         let n = self.reg(1);
@@ -1136,9 +1257,11 @@ impl<'a, 'f> Lifter<'a, 'f> {
         self.b.switch_to_block(done);
     }
 
-    /// Run a host helper on the synced state.
-    fn helper(&mut self, f: FuncRef, extra: Option<i64>) {
-        self.store_state();
+    /// Run a host helper on the registers and flags in the `Cpu`; it changes those of the registers
+    /// in `set`, and may the flags.
+    fn helper(&mut self, f: FuncRef, extra: Option<i64>, set: u8) {
+        self.store_regs(0xff);
+        self.store_flags(0x1f);
         match extra {
             Some(x) => {
                 let x = self.iconst(I32, x);
@@ -1146,296 +1269,166 @@ impl<'a, 'f> Lifter<'a, 'f> {
             }
             None => self.b.ins().call(f, &[self.cpu]),
         };
-        self.load_state();
+        self.k.regs = 0;
+        self.load_regs(set);
+        self.load_flags();
     }
 
     // ---- the function ---------------------------------------------------------------------------
-    pub fn lift(mut self, code: &mut crate::discover::Code) -> Vec<String> {
-        let addrs: Vec<u32> = self.f.ins.iter().copied().collect();
-        for &a in &addrs {
-            let b = self.b.create_block();
-            self.blocks.insert(a, b);
+    /// The frame of a function's code, its states from those at its entry.
+    fn new_frame(&self, entry: u32, steps: Rc<Steps>, start: [Known; 2], live: u16, ret: Option<u32>, inner: &HashMap<u32, Rc<Inner>>) -> Frame {
+        let sums = &self.an.sums;
+        let (mut into, mut out) = flow::live(&steps, live, sums);
+        // BW_FLAGS_ALL=1: everything counts as read (to find a fault in `live`)
+        if crate::config::env("FLAGS_ALL").is_some() {
+            into.fill(ALL);
+            out.fill(ALL);
         }
-        if crate::rt::count_file().is_some() {
-            let ptr = self.cfg.pointer_type();
-            let at = self
-                .b
-                .ins()
-                .iconst(ptr, crate::rt::counter(self.f.entry) as *const _ as i64);
-            let n = self.b.ins().load(I32, mf(), at, 0);
-            let n = self.b.ins().iadd_imm_u(n, 1);
-            self.b.ins().store(mf(), n, at, 0);
-        }
-        match self.blocks.get(&self.f.entry) {
-            Some(&b) => {
-                self.b.ins().jump(b, &[]);
-            }
-            None => self.trap(self.f.entry, TRAP_INT),
-        }
-        // the x87 cache lives along straight runs of instructions: not in functions with a
-        // jump through a table (every instruction may be reached from it)
-        let indirect = addrs
-            .iter()
-            .any(|&a| code.at(a).unwrap().flow_control() == FlowControl::IndirectBranch);
-        // nor with rewritten instructions (each version is lifted in its own branch)
-        let variants = addrs.iter().any(|a| self.smc.variants.contains_key(a));
-        if !variants && crate::config::env("FLAGS_ALL").is_none() {
-            self.live = flag_liveness(code, &addrs);
-        }
-        self.xc.enabled =
-            !indirect && !variants && X87_CACHE.load(std::sync::atomic::Ordering::Relaxed);
-        self.joins = addrs
-            .iter()
-            .filter_map(|&a| direct_target(&code.at(a).unwrap()).filter(|&t| self.f.inside(t)))
-            .collect();
-        self.joins.insert(self.f.entry);
-        // overlapping instructions (Watcom's `test ax, imm` hiding a `mov`): an instruction
-        // reached by falling through from one that is not the one before it
-        for w in addrs.windows(2) {
-            let next = code.at(w[0]).unwrap().next_ip32();
-            if next != w[1] {
-                self.joins.insert(next);
-                self.joins.insert(w[1]);
+        let flows = [true, false].map(|near| flow::flow(&steps, entry, start[!near as usize], near, sums, inner));
+        let mut leaders = HashSet::from([entry]);
+        let mut heads = HashSet::new();
+        for s in &steps.v {
+            if let Some(t) = direct_target(&s.i).filter(|_| !matches!(s.kind, Kind::Call(_) | Kind::Ftol)) {
+                leaders.insert(t);
+                if t <= s.i.ip32() {
+                    heads.insert(t);
+                }
             }
         }
-        self.joins.extend(self.smc.variants.keys().copied());
-        let runs = if self.xc.enabled {
-            self.rz_runs(code, &addrs)
-        } else {
-            HashMap::new()
-        };
-        for run in runs.values() {
-            // the run's versions both end with the cache written back
-            let last = code.at(*run.last().unwrap()).unwrap();
-            self.joins.insert(last.next_ip32());
+        leaders.extend(steps.tables.values().flatten());
+        if steps.any {
+            leaders.extend(steps.v.iter().map(|s| s.i.ip32()));
         }
+        Frame { entry, steps, into, out, flows, leaders, heads, ret }
+    }
+
+    pub fn lift(mut self) -> Vec<String> {
+        let entry = self.f.entry;
+        let steps = self.an.steps[&entry].clone();
         // small functions called directly: lifted into this one
+        let mut inner: HashMap<u32, Rc<Inner>> = HashMap::new();
         if crate::config::env("NO_INLINE").is_none() {
-            for &a in &addrs {
-                let i = code.at(a).unwrap();
-                if i.flow_control() != FlowControl::Call || self.smc.imm.contains_key(&a) {
-                    continue;
+            let mut left = INLINE_BUDGET;
+            let mut can: HashMap<u32, Option<Rc<Inner>>> = HashMap::new();
+            for s in &steps.v {
+                let Kind::Call(Some(t)) = s.kind else { continue };
+                let c = can
+                    .entry(t)
+                    .or_insert_with(|| self.inlinable(t).map(|steps| Rc::new(Inner { entry: t, steps })));
+                if let Some(c) = c.as_ref().filter(|c| c.steps.v.len() <= left) {
+                    left -= c.steps.v.len();
+                    inner.insert(s.i.ip32(), c.clone());
                 }
-                if let Some(t) = direct_target(&i).filter(|t| !self.inlines.contains_key(t))
-                    && let Some(inl) = self.inlinable(code, t)
-                {
-                    self.inlines.insert(t, inl);
-                }
             }
         }
-        // loop heads: targets of backward branches inside the function
-        let heads: std::collections::HashSet<u32> = addrs
-            .iter()
-            .filter_map(|&a| {
-                direct_target(&code.at(a).unwrap()).filter(|&t| t <= a && self.f.inside(t))
-            })
-            .collect();
-        for &a in &addrs {
-            let i = code.at(a).unwrap();
-            let blk = self.blocks[&a];
-            self.b.switch_to_block(blk);
-            if heads.contains(&a) {
-                self.poll();
-            }
-            // an instruction the game rewrites: the version its current bytes encode
-            for (bytes, v) in self.smc.variants.get(&a).into_iter().flatten() {
-                let same = self.code_is(a, bytes);
-                let (this, other) = (self.b.create_block(), self.b.create_block());
-                self.b.ins().brif(same, this, &[], other, &[]);
-                self.b.switch_to_block(this);
-                self.emit(v);
-                self.b.switch_to_block(other);
-            }
-            match runs.get(&a) {
-                Some(run) => self.versions(code, run),
-                None => self.emit(&i),
-            }
+        let live = self.an.sums[&entry].ret;
+        let main = self.new_frame(entry, steps.clone(), [Known::default(); 2], live, None, &inner);
+        self.frames.push(main);
+        for (n, s) in steps.v.iter().enumerate() {
+            let Some(c) = inner.get(&s.i.ip32()) else { continue };
+            let start = [0, 1].map(|g| flow::at_inner(self.frames[0].flows[g].at[n].unwrap_or_default()));
+            let live = self.frames[0].out[n];
+            let fr = self.new_frame(c.entry, c.steps.clone(), start, live, Some(s.i.next_ip32()), &HashMap::new());
+            self.sites.insert(s.i.ip32(), self.frames.len());
+            self.frames.push(fr);
         }
-        let mut exits: Vec<(u32, Block)> = self.exits.iter().map(|(&t, &b)| (t, b)).collect();
-        exits.sort_unstable();
-        for (tgt, blk) in exits {
-            self.b.switch_to_block(blk);
-            let t = self.iconst(I32, tgt as i64);
-            self.exit_to(t, Some(tgt));
+
+        self.count(entry);
+        self.general = !self.cached || crate::config::env("NO_NEAR24").is_some();
+        self.reload(0);
+        if steps.at.contains_key(&entry) {
+            let b = self.edge_to(self.general, entry);
+            self.b.ins().jump(b, &[]);
+        } else {
+            self.trap(entry, TRAP_INT);
         }
-        if let Some(d) = self.dyn_block {
-            self.b.switch_to_block(d);
-            let t = self.b.block_params(d)[0];
-            let mut sw = Switch::new();
-            for &a in &addrs {
-                sw.set_entry(a as u128, self.blocks[&a]);
+        loop {
+            if let Some(at) = self.todo[0].pop() {
+                self.run(at);
+            } else if let Some(w) = self.ways_todo.pop() {
+                self.start(self.ways[&w], w.to, w.from);
+                // (while it is on its way it belongs to neither copy: a double may be one)
+                self.general = w.back || w.to.1;
+                self.conform(w.to, w.back);
+            } else if let Some(at) = self.todo[1].pop() {
+                self.run(at);
+            } else if let Some(x @ (tgt, k)) = self.exits_todo.pop() {
+                self.start(self.exits[&x], (0, true, tgt), k);
+                let t = self.iconst(I32, tgt as i64);
+                let live = live | self.an.sums.get(&tgt).map_or(ALL, |c| c.entry);
+                self.exit_to(t, Some(tgt), live);
+            } else {
+                break;
             }
-            let out = self.b.create_block();
-            sw.emit(&mut self.b, t, out);
-            self.b.switch_to_block(out);
-            self.exit_to(t, None);
         }
         self.b.seal_all_blocks();
-        let missing = std::mem::take(&mut self.missing);
         self.b.finalize(self.cfg);
-        missing
+        self.missing.into_values().collect()
     }
 
-    /// Straight runs of instructions worth a version for the control word 0xc7f (the
-    /// renderer's: 24 bits, truncating), by their first address: plain instructions (x87
-    /// arithmetic, loads and stores, integer ones), none reached from elsewhere but the first,
-    /// at least `VERSION_OPS` x87 operations. Not in them: what changes the control word,
-    /// calls a helper, or converts a 64-bit integer (rounded by the SSE rounding mode).
-    fn rz_runs(&self, code: &mut crate::discover::Code, addrs: &[u32]) -> HashMap<u32, Vec<u32>> {
-        use Mnemonic::*;
-        let fits = |i: &Instruction| {
-            let m = i.mnemonic();
-            let mem = |s: MemorySize| {
-                i.op_count() > 0 && i.op0_kind() == OpKind::Memory && i.memory_size() == s
-            };
-            let x87_ok = match m {
-                Fld | Fst | Fstp => !mem(MemorySize::Float80),
-                Fild => !mem(MemorySize::Int64),
-                Fist | Fistp | Fisttp | Fxch | Fadd | Faddp | Fiadd | Fsub | Fsubp | Fisub
-                | Fsubr | Fsubrp | Fisubr | Fmul | Fmulp | Fimul | Fdiv | Fdivp | Fidiv | Fdivr
-                | Fdivrp | Fidivr | Fchs | Fabs | Fsqrt | Frndint | Fld1 | Fldz | Fcom | Fcomp
-                | Fucom | Fucomp | Ficom | Ficomp | Fcompp | Fucompp | Ftst | Fcomi | Fcomip
-                | Fucomi | Fucomip | Fnstsw | Fnstcw | Fnclex | Fincstp | Fdecstp | Ffree
-                | Fnop => true,
-                _ => !x87::is_x87(m),
-            };
-            plain(i) && x87_ok && i.flow_control() == FlowControl::Next && unsupported(i).is_none()
-        };
-        let arith = |i: &Instruction| {
-            matches!(
-                i.mnemonic(),
-                Fadd | Faddp
-                    | Fiadd
-                    | Fsub
-                    | Fsubp
-                    | Fisub
-                    | Fsubr
-                    | Fsubrp
-                    | Fisubr
-                    | Fmul
-                    | Fmulp
-                    | Fimul
-                    | Fdiv
-                    | Fdivp
-                    | Fidiv
-                    | Fdivr
-                    | Fdivrp
-                    | Fidivr
-                    | Fsqrt
-            )
-        };
-        let mut runs = HashMap::new();
-        let mut k = 0;
-        while k < addrs.len() {
-            let (mut j, mut ops) = (k, 0);
-            while j < addrs.len() {
-                let i = code.at(addrs[j]).unwrap();
-                let entered = j > k
-                    && (self.joins.contains(&addrs[j])
-                        || code.at(addrs[j - 1]).unwrap().next_ip32() != addrs[j]);
-                if entered || !fits(&i) || self.smc.variants.contains_key(&addrs[j]) {
-                    break;
-                }
-                ops += arith(&i) as usize;
-                j += 1;
-            }
-            if ops >= VERSION_OPS {
-                runs.insert(addrs[k], addrs[k..j].to_vec());
-            }
-            k = j.max(k + 1);
-        }
-        runs
+    /// Makes a block's code from here on, in the state `k`.
+    fn start(&mut self, b: Block, at: At, k: Known) {
+        self.b.switch_to_block(b);
+        (self.frame, self.general, self.ip) = at;
+        self.keep_popped = self.frames[self.frame].steps.keep;
+        self.k = k;
+        (self.last, self.status, self.ah) = (None, None, None);
+        self.b.set_srcloc(ir::SourceLoc::new(self.ip));
     }
 
-    /// A straight run (`rz_runs`) lifted twice: under the control word 0xc7f with the SSE
-    /// rounding set to truncate (`rt_mxcsr_rz`), where x87 arithmetic is a double operation cut
-    /// to 24 bits (`arith_rz`) without the checks the general case needs; else as usual. The
-    /// cache is written back before (nothing computed before the SSE mode changes is used
-    /// after it: Cranelift would have shared it) and at the end of both.
-    fn versions(&mut self, code: &mut crate::discover::Code, run: &[u32]) {
-        self.x87_settle();
-        let cw = self.fcw();
-        let cw = self.b.ins().uextend(I32, cw);
-        let pcrc = self.b.ins().band_imm_u(cw, 0xf00);
-        let rz = self.b.ins().icmp_imm_u(IntCC::Equal, pcrc, 0xc00);
-        let (rz_blk, other) = (self.b.create_block(), self.b.create_block());
-        self.b.ins().brif(rz, rz_blk, &[], other, &[]);
-        self.b.switch_to_block(rz_blk);
-        let call = self.b.ins().call(self.refs.mxcsr_rz, &[]);
-        self.rz = Some(self.b.inst_results(call)[0]);
-        // its own blocks for the run's instructions but the first
-        let kept: Vec<(u32, Block)> = run[1..]
-            .iter()
-            .map(|&a| (a, self.blocks.insert(a, self.b.create_block()).unwrap()))
-            .collect();
-        for (n, &a) in run.iter().enumerate() {
-            if n > 0 {
-                let blk = self.blocks[&a];
-                self.b.switch_to_block(blk);
-            }
-            self.emit(&code.at(a).unwrap());
+    /// The instructions from a block's first one to one that has a block of its own, or a jump.
+    fn run(&mut self, at: At) {
+        self.start(self.blocks[&at], at, self.want(at));
+        let steps = self.frames[self.frame].steps.clone();
+        let mut n = steps.at[&at.2];
+        if self.frames[self.frame].heads.contains(&at.2) {
+            self.poll();
         }
-        assert!(
-            self.rz.is_none(),
-            "a version's run ends with the cache written back"
-        );
-        self.blocks.extend(kept);
-        self.b.switch_to_block(other);
-        if crate::config::env("NO_NEAR24").is_none() {
-            // 24 bits to nearest
-            let (n_blk, rest) = (self.b.create_block(), self.b.create_block());
-            let near = self.b.ins().icmp_imm_u(IntCC::Equal, pcrc, 0);
-            self.b.ins().brif(near, n_blk, &[], rest, &[]);
-            self.b.switch_to_block(n_blk);
-            self.near24 = true;
-            let kept: Vec<(u32, Block)> = run[1..]
-                .iter()
-                .map(|&a| (a, self.blocks.insert(a, self.b.create_block()).unwrap()))
-                .collect();
-            for (n, &a) in run.iter().enumerate() {
-                if n > 0 {
-                    let blk = self.blocks[&a];
-                    self.b.switch_to_block(blk);
+        loop {
+            let s = &steps.v[n];
+            self.ip = s.i.ip32();
+            self.out = self.frames[self.frame].out[n];
+            let live = self.frames[self.frame].into[n];
+            // the guest instruction of the code made from here (`jit::guest_at`: profiles by
+            // instruction)
+            self.b.set_srcloc(ir::SourceLoc::new(self.ip));
+            let ends = match unsupported(&s.i) {
+                Some(why) => {
+                    // inlined: the callee's own (it lies on a path its function never takes here:
+                    // the callee is counted for it, not every caller)
+                    if self.frame == 0 {
+                        self.missing.insert(self.ip, why);
+                    }
+                    self.sync(ALL);
+                    let x = self.iconst(I32, self.ip as i64);
+                    self.b.ins().call(self.refs.unimpl, &[self.cpu, x]);
+                    self.b.ins().return_(&[]);
+                    true
                 }
-                self.emit(&code.at(a).unwrap());
+                None => self.insn(s, live),
+            };
+            if ends {
+                return;
             }
-            assert!(
-                !self.near24,
-                "a version's run ends with the cache written back"
-            );
-            self.blocks.extend(kept);
-            self.b.switch_to_block(rest);
-        }
-        if crate::config::env("NO_USUAL87").is_none() {
-            // the usual control words: a version of their own (the general one's branches
-            // spread its code: Recoil's vertex loop of ~40 instructions became ~7700)
-            let m = self.b.ins().band_imm_u(cw, 0xe00);
-            let usual = self.b.ins().icmp_imm_u(IntCC::Equal, m, 0x200);
-            let (u_blk, general) = (self.b.create_block(), self.b.create_block());
-            self.b.ins().brif(usual, u_blk, &[], general, &[]);
-            self.b.switch_to_block(u_blk);
-            self.usual87 = true;
-            let kept: Vec<(u32, Block)> = run[1..]
-                .iter()
-                .map(|&a| (a, self.blocks.insert(a, self.b.create_block()).unwrap()))
-                .collect();
-            for (n, &a) in run.iter().enumerate() {
-                if n > 0 {
-                    let blk = self.blocks[&a];
-                    self.b.switch_to_block(blk);
+            if !self.cached {
+                self.store_places(self.k.st);
+                self.store_top(self.k.d);
+                self.k.ok = 0;
+            }
+            let next = s.i.next_ip32();
+            match steps.at.get(&next) {
+                Some(&k)
+                    if !self.frames[self.frame].leaders.contains(&next)
+                        && !self.blocks.contains_key(&(self.frame, self.general, next)) =>
+                {
+                    n = k;
                 }
-                self.emit(&code.at(a).unwrap());
+                _ => {
+                    self.goto(next);
+                    return;
+                }
             }
-            assert!(
-                !self.usual87,
-                "a version's run ends with the cache written back"
-            );
-            self.blocks.extend(kept);
-            self.b.switch_to_block(general);
         }
-        // the general version: the first instruction here, the others as the loop comes to
-        // them
-        self.emit(&code.at(run[0]).unwrap());
     }
 
     /// At a loop head: let another guest thread run if one is waiting for its turn.
@@ -1444,6 +1437,7 @@ impl<'a, 'f> Lifter<'a, 'f> {
         let at = self.b.ins().symbol_value(ptr, self.refs.poll);
         let v = self.b.ins().load(I32, mf(), at, 0);
         let (slow, on) = (self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(slow);
         self.b.ins().brif(v, slow, &[], on, &[]);
         self.b.switch_to_block(slow);
         // the state stays in its variables: nothing reads a waiting thread's registers, and
@@ -1453,102 +1447,47 @@ impl<'a, 'f> Lifter<'a, 'f> {
         self.b.switch_to_block(on);
     }
 
-    /// One instruction, continuing at the next unless it ends its block.
-    fn emit(&mut self, i: &Instruction) {
-        self.out = self.live.get(&i.ip32()).copied().unwrap_or(ALL_FLAGS);
-        // the guest instruction of the code made from here (`jit::guest_at`: profiles by
-        // instruction)
-        self.b
-            .set_srcloc(cranelift_codegen::ir::SourceLoc::new(i.ip32()));
-        let ends = match unsupported(i) {
-            Some(why) => {
-                // inlined: the callee's own (it lies on a path its function never takes here,
-                // as _ftol's SSE way: the callee is counted for it, not every caller)
-                if self.inline_ret.is_none() {
-                    self.missing.push(why);
-                }
-                self.x87_settle();
-                self.store_state();
-                let x = self.iconst(I32, i.ip32() as i64);
-                self.b.ins().call(self.refs.unimpl, &[self.cpu, x]);
-                self.b.ins().return_(&[]);
-                true
-            }
-            None => self.insn(i),
-        };
-        if !ends {
-            // a join, or the next function (an entry that runs on into it, test `x87_fall`)
-            let next = i.next_ip32();
-            if self.joins.contains(&next) || !self.f.inside(next) {
-                self.x87_settle();
-            }
-            self.goto(i.next_ip32());
-        }
-    }
-
-    /// Whether guest memory at `a` holds these bytes now.
-    fn code_is(&mut self, a: u32, bytes: &[u8]) -> Value {
-        let mut all = self.iconst(I8, 1);
-        for (k, &x) in bytes.iter().enumerate() {
-            let p = self.iconst(I32, (a + k as u32) as i64);
-            let v = self.load(p, 1);
-            let eq = self.b.ins().icmp_imm_u(IntCC::Equal, v, x as i64);
-            all = self.b.ins().band(all, eq);
-        }
-        all
-    }
-
-    /// One instruction; true if it ended its block (jump, return, trap).
-    fn insn(&mut self, i: &Instruction) -> bool {
+    /// One instruction (`live`: before it); true if it ended its block (jump, return, trap).
+    fn insn(&mut self, step: &Step, live: u16) -> bool {
         use Mnemonic::*;
+        let i = &step.i;
         let m = i.mnemonic();
-        // the x87 cache stays over plain integer instructions; anything that may branch, call
-        // or reach a helper writes it back first, on the one path all later code follows
-        if !plain(i) || i.flow_control() != FlowControl::Next {
-            self.x87_settle();
-        }
         match i.flow_control() {
             FlowControl::ConditionalBranch
             | FlowControl::UnconditionalBranch
             | FlowControl::IndirectBranch => {
-                return self.jump_insn(i);
+                return self.jump_insn(step);
             }
             FlowControl::Call | FlowControl::IndirectCall => {
-                match direct_target(i) {
-                    Some(_) if self.smc.imm.contains_key(&i.ip32()) => {
-                        let t = self.rel_target(i);
-                        self.call_to(i, t, None);
-                    }
-                    Some(t) if self.can_inline(t) => {
-                        self.inline_call(i, t);
-                        return true;
-                    }
-                    Some(t) => {
+                match step.kind {
+                    Kind::Ftol => self.ftol(),
+                    Kind::Call(Some(t)) => {
+                        if let (0, Some(&site)) = (self.frame, self.sites.get(&i.ip32())) {
+                            self.inline_call(i, site);
+                            return true;
+                        }
                         let v = self.iconst(I32, t as i64);
-                        self.call_to(i, v, Some(t));
+                        self.call_to(step, v, Some(t), live);
                     }
-                    None => {
-                        let v = self.rd(i, 0, 4);
-                        self.call_to(i, v, None);
+                    _ => {
+                        let v = if direct_target(i).is_some() { self.rel_target(i) } else { self.rd(i, 0, 4) };
+                        self.call_to(step, v, None, live);
                     }
                 }
                 return false;
             }
             FlowControl::Return => {
-                let n = if i.op_count() > 0 {
-                    i.immediate16() as i64
-                } else {
-                    0
-                };
-                let sp = self.reg(4);
+                let n = if i.op_count() > 0 { i.immediate16() as i64 } else { 0 };
+                let sp = self.reg(ESP);
                 let sp = self.b.ins().iadd_imm_s(sp, 4 + n);
-                self.set_reg(4, sp);
+                self.set_reg(ESP, sp);
                 // an inlined function's: on in its caller, the state in its variables
-                if let Some(cont) = self.inline_ret {
-                    self.b.ins().jump(cont, &[]);
+                if let Some(next) = self.frames[self.frame].ret {
+                    self.frame = 0;
+                    self.goto(next);
                     return true;
                 }
-                self.store_state();
+                self.sync(live);
                 self.b.ins().return_(&[]);
                 return true;
             }
@@ -1559,7 +1498,7 @@ impl<'a, 'f> Lifter<'a, 'f> {
             return true;
         }
         if x87::is_x87(m) {
-            self.x87(i);
+            self.x87(step);
             return false;
         }
         if is_setcc(i) {
@@ -1633,6 +1572,7 @@ impl<'a, 'f> Lifter<'a, 'f> {
                     .icmp_imm_u(IntCC::Equal, if m == Inc { r } else { x }, min);
                 self.set_flag(self.of, o);
                 self.set_zsp(r);
+                self.last = Some(Last::Value { r, logic: false });
                 self.wr(i, 0, r);
             }
             Neg => {
@@ -1822,6 +1762,11 @@ impl<'a, 'f> Lifter<'a, 'f> {
                     let f = self.bit8(a, bit);
                     self.set_flag(var, f);
                 }
+                // a compare's condition codes: C0 to CF, C2 to PF, C3 to ZF
+                if let Some(ah) = self.ah.filter(|ah| ah.known & 0x45 == 0x45) {
+                    let val = ah.val.map(|v| v & 1 | (v & 4) >> 1 | (v & 0x40) >> 4);
+                    self.set_compared(ah.a, ah.b, val, 0b111);
+                }
             }
             Clc | Stc => {
                 let v = self.iconst(I8, (m == Stc) as i64);
@@ -1967,8 +1912,8 @@ impl<'a, 'f> Lifter<'a, 'f> {
                 let di = self.b.ins().iadd(di, step);
                 self.set_reg(7, di);
             }
-            Cpuid => self.helper(self.refs.cpuid, None),
-            Rdtsc => self.helper(self.refs.rdtsc, None),
+            Cpuid => self.helper(self.refs.cpuid, None, 0b1111),
+            Rdtsc => self.helper(self.refs.rdtsc, None, 0b0101),
             _ => {
                 let (kind, size) = match m {
                     Movsb => (0, 1),
@@ -2001,7 +1946,7 @@ impl<'a, 'f> Lifter<'a, 'f> {
                 } else if rep == 0 && kind <= 1 {
                     self.move_one(kind == 0, size as u32);
                 } else {
-                    self.helper(self.refs.string, Some(op));
+                    self.helper(self.refs.string, Some(op), 0b1100_0011);
                 }
             }
         }
@@ -2043,53 +1988,61 @@ impl<'a, 'f> Lifter<'a, 'f> {
         self.b.ins().ireduce(I8, s)
     }
 
-    fn jump_insn(&mut self, i: &Instruction) -> bool {
+    fn jump_insn(&mut self, step: &Step) -> bool {
+        let i = &step.i;
         let next = i.next_ip32();
         if direct_target(i).is_some() && self.smc.imm.contains_key(&i.ip32()) {
             // a branch whose offset the game rewrites: the target is only known at run time
             let t = self.rel_target(i);
-            let go = self.branch_cond(i);
             let far = self.b.create_block();
-            match go {
-                Some(c) => {
-                    let n = self.target_block(next);
-                    self.b.ins().brif(c, far, &[], n, &[]);
+            match self.branch_cond(i) {
+                Some((c, not)) => {
+                    let n = self.edge(next);
+                    let (yes, no) = if not { (n, far) } else { (far, n) };
+                    self.b.ins().brif(c, yes, &[], no, &[]);
                 }
                 None => {
                     self.b.ins().jump(far, &[]);
                 }
             }
             self.b.switch_to_block(far);
-            self.jump_dyn(t);
+            let all: Vec<u32> = self.frames[self.frame].steps.v.iter().map(|s| s.i.ip32()).collect();
+            self.jump_table(t, &all);
             return true;
         }
         if let Some(t) = direct_target(i) {
             match self.branch_cond(i) {
-                Some(go) => self.branch(go, t, next),
+                Some((c, not)) => {
+                    let (t, n) = (self.edge(t), self.edge(next));
+                    let (yes, no) = if not { (n, t) } else { (t, n) };
+                    self.b.ins().brif(c, yes, &[], no, &[]);
+                }
                 None => self.goto(t),
             }
             return true;
         }
         // through a register or memory
         let t = self.rd(i, 0, 4);
-        if let Some(tbl) = self.f.tables.get(&i.ip32()).cloned() {
-            let mut targets = tbl;
-            targets.sort_unstable();
-            targets.dedup();
-            let mut sw = Switch::new();
-            for t in targets {
-                let b = self.target_block(t);
-                sw.set_entry(t as u128, b);
-            }
-            let other = self.b.create_block();
-            sw.emit(&mut self.b, t, other);
-            self.b.switch_to_block(other);
-            self.jump_dyn(t);
-        } else {
+        let steps = self.frames[self.frame].steps.clone();
+        match steps.tables.get(&i.ip32()) {
+            Some(targets) => self.jump_table(t, targets),
             // tail jump through a pointer (import thunks, function pointers)
-            self.exit_to(t, None);
+            None => self.exit_to(t, None, ALL),
         }
         true
+    }
+
+    /// Jump to one of `targets`; to another address through dispatch.
+    fn jump_table(&mut self, t: Value, targets: &[u32]) {
+        let mut sw = Switch::new();
+        for &a in targets {
+            let b = self.edge(a);
+            sw.set_entry(a as u128, b);
+        }
+        let other = self.b.create_block();
+        sw.emit(&mut self.b, t, other);
+        self.b.switch_to_block(other);
+        self.exit_to(t, None, ALL);
     }
 
     /// next + the rewritten offset of a jump or call
@@ -2098,8 +2051,9 @@ impl<'a, 'f> Lifter<'a, 'f> {
         self.b.ins().iadd_imm_s(off, i.next_ip32() as i64)
     }
 
-    /// When a direct branch is taken (None: always), updating ecx for loop.
-    fn branch_cond(&mut self, i: &Instruction) -> Option<Value> {
+    /// When a direct branch is taken (None: always; true: when the value is 0), updating ecx for
+    /// loop.
+    fn branch_cond(&mut self, i: &Instruction) -> Option<(Value, bool)> {
         use Mnemonic::*;
         Some(match i.mnemonic() {
             Jmp => return None,
@@ -2117,7 +2071,7 @@ impl<'a, 'f> Lifter<'a, 'f> {
                     };
                     go = self.b.ins().band(go, z);
                 }
-                go
+                (go, false)
             }
             Jecxz | Jcxz => {
                 let c = if i.mnemonic() == Jecxz {
@@ -2125,9 +2079,9 @@ impl<'a, 'f> Lifter<'a, 'f> {
                 } else {
                     self.read_reg(Register::CX)
                 };
-                self.b.ins().icmp_imm_u(IntCC::Equal, c, 0)
+                (self.b.ins().icmp_imm_u(IntCC::Equal, c, 0), false)
             }
-            _ => self.cond(i.condition_code()),
+            _ => self.cond2(i.condition_code()),
         })
     }
 
@@ -2145,6 +2099,7 @@ impl<'a, 'f> Lifter<'a, 'f> {
             let one = self.iconst(I8, 1);
             self.set_flag(self.zf, one);
             self.set_flag(self.pf, one);
+            self.last = Some(Last::Value { r: z, logic: true });
             return;
         }
         let (x, y) = (self.rd(i, 0, n), self.rd(i, 1, n));
@@ -2208,8 +2163,60 @@ impl<'a, 'f> Lifter<'a, 'f> {
             }
         };
         self.set_zsp(r);
+        self.last = match m {
+            Cmp | Sub => Some(Last::Sub { x, y, r }),
+            And | Or | Xor | Test => Some(Last::Value { r, logic: true }),
+            Add => Some(Last::Value { r, logic: false }),
+            _ => None,
+        };
+        let ah = self.ah;
         if !matches!(m, Cmp | Test) {
             self.wr(i, 0, r);
+        }
+        if let Some(ah) = ah {
+            self.compared_ah(i, m, ah);
+        }
+    }
+
+    /// `test ah, n` and the like after `fnstsw ax`: the flags, for each way the FPU's last compare
+    /// may have come out, so that the jump behind it is made from the compare itself.
+    fn compared_ah(&mut self, i: &Instruction, m: Mnemonic, ah: Ah) {
+        use Mnemonic::*;
+        if i.op0_kind() != OpKind::Register || i.op1_kind() == OpKind::Register || i.op1_kind() == OpKind::Memory {
+            return;
+        }
+        if self.smc.imm.contains_key(&i.ip32()) {
+            return;
+        }
+        let n = i.immediate(1) as u32;
+        let n = match i.op0_register() {
+            Register::AH if m != Test || n & 0xff == n => n & 0xff,
+            // test ax, 4100h
+            Register::AX | Register::EAX if m == Test && n & 0xffff_00ff == 0 => n >> 8,
+            _ => return,
+        } as u8;
+        let flags = |v: u8, cf: bool, of: bool, high: bool| {
+            // PF is of the lowest byte: 0 where AH is not it
+            let parity = high || v.count_ones() % 2 == 0;
+            cf as u8 | (parity as u8) << 1 | ((v == 0) as u8) << 2 | ((v >> 7) & (!high) as u8) << 3 | (of as u8) << 4
+        };
+        let high = i.op0_register() != Register::AH;
+        match m {
+            Test | And if n & !ah.known == 0 => {
+                let val = ah.val.map(|v| flags(v & n, false, false, high));
+                self.set_compared(ah.a, ah.b, val, 0x1f);
+                if m == And {
+                    self.ah = Some(Ah { known: 0xff, val: ah.val.map(|v| v & n), ..ah });
+                }
+            }
+            Cmp if ah.known == 0xff => {
+                let val = ah.val.map(|v| {
+                    let r = v.wrapping_sub(n);
+                    flags(r, v < n, (v ^ n) & (v ^ r) & 0x80 != 0, false)
+                });
+                self.set_compared(ah.a, ah.b, val, 0x1f);
+            }
+            _ => {}
         }
     }
 
@@ -2586,12 +2593,7 @@ impl<'a, 'f> Lifter<'a, 'f> {
         self.b.ins().brif(zero, bad, &[], ok, &[]);
         self.b.switch_to_block(bad);
         // the registers for the report only: flags, TOP and the x87 cache stay as they are
-        for k in 0..8 {
-            let v = self.b.use_var(self.r[k]);
-            self.b
-                .ins()
-                .store(mf(), v, self.cpu, (offset_of!(Cpu, r) + 4 * k) as i32);
-        }
+        self.store_regs(0xff);
         let (a, k) = (
             self.iconst(I32, i.ip32() as i64),
             self.iconst(I32, TRAP_DIV0),
@@ -2660,103 +2662,4 @@ impl<'a, 'f> Lifter<'a, 'f> {
 /// eax..edi -> 0..7 for any size of the register
 fn gpr(r: Register) -> usize {
     r.full_register32() as usize - Register::EAX as usize
-}
-
-/// CF, PF, ZF, SF, OF: bits 0 to 4 of a flag set.
-const ALL_FLAGS: u8 = 0x1f;
-
-/// A flag set from iced's RFLAGS bits.
-fn flag_set(bits: u32) -> u8 {
-    use iced_x86::RflagsBits as R;
-    [R::CF, R::PF, R::ZF, R::SF, R::OF]
-        .iter()
-        .enumerate()
-        .filter(|(_, b)| bits & **b != 0)
-        .fold(0, |s, (k, _)| s | 1 << k)
-}
-
-/// The flags live after each instruction of a function (its instructions `addrs`): read by a
-/// later one before written. Flags were computed after every instruction that sets them,
-/// where only a branch reads a few: in loops each became a block parameter Cranelift keeps,
-/// all computed in every pass (parity by popcnt, sign, overflow). Calls, returns, jumps out of
-/// the function or through a table count as reading all (code may pass flags across them);
-/// a shift or rotate by a count that may be 0, and a repeated comparison (cmps, scas), may leave
-/// the flags it sets (reads them too).
-fn flag_liveness(code: &mut crate::discover::Code, addrs: &[u32]) -> HashMap<u32, u8> {
-    use Mnemonic::*;
-    let inside: std::collections::HashSet<u32> = addrs.iter().copied().collect();
-    let mut info: Vec<(u32, u8, u8, [Option<u32>; 2])> = Vec::with_capacity(addrs.len());
-    for &a in addrs {
-        let i = code.at(a).unwrap();
-        let mut uses = flag_set(i.rflags_read());
-        let defs = flag_set(i.rflags_modified());
-        let counted = matches!(
-            i.mnemonic(),
-            Shl | Sal | Shr | Sar | Rol | Ror | Rcl | Rcr | Shld | Shrd
-        );
-        if counted {
-            let last = i.op_count() - 1;
-            let sure = matches!(i.op_kind(last), OpKind::Immediate8) && i.immediate8() & 0x1f != 0;
-            if !sure {
-                uses |= defs;
-            }
-        }
-        // comparing with ecx 0 compares nothing and leaves them too (`xor eax, eax; repe cmpsb`)
-        if matches!(i.mnemonic(), Cmpsb | Cmpsw | Cmpsd | Scasb | Scasw | Scasd)
-            && (i.has_repe_prefix() || i.has_repne_prefix())
-        {
-            uses |= defs;
-        }
-        let next = Some(i.next_ip32()).filter(|n| inside.contains(n));
-        let target = direct_target(&i);
-        let succ = match i.flow_control() {
-            FlowControl::Next => [next, None],
-            FlowControl::UnconditionalBranch => match target.filter(|t| inside.contains(t)) {
-                Some(t) => [Some(t), None],
-                None => {
-                    uses = ALL_FLAGS;
-                    [None, None]
-                }
-            },
-            FlowControl::ConditionalBranch => match target.filter(|t| inside.contains(t)) {
-                Some(t) => [Some(t), next],
-                None => {
-                    uses = ALL_FLAGS;
-                    [next, None]
-                }
-            },
-            _ => {
-                uses = ALL_FLAGS;
-                [next, None]
-            }
-        };
-        // on past the function's end (into the next one)
-        if matches!(
-            i.flow_control(),
-            FlowControl::Next | FlowControl::ConditionalBranch
-        ) && next.is_none()
-        {
-            uses = ALL_FLAGS;
-        }
-        info.push((a, uses, defs, succ));
-    }
-    let index: HashMap<u32, usize> = info.iter().enumerate().map(|(k, x)| (x.0, k)).collect();
-    let mut live_in = vec![0u8; info.len()];
-    let mut out = vec![0u8; info.len()];
-    loop {
-        let mut changed = false;
-        for k in (0..info.len()).rev() {
-            let (_, uses, defs, succ) = info[k];
-            let o = succ.iter().flatten().fold(0, |s, t| s | live_in[index[t]]);
-            let l = uses | (o & !defs);
-            if (o, l) != (out[k], live_in[k]) {
-                (out[k], live_in[k]) = (o, l);
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    info.iter().zip(out).map(|(x, o)| (x.0, o)).collect()
 }

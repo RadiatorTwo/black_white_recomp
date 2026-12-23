@@ -88,8 +88,9 @@ game's DLLs IFC22, LHLogR, LHaudiodllR, LHMultiplayerR, LHDialogLib, wearasr, bi
   recomp_kit (2026-12-21, its speed work: guest memory at `rt::FIXED_BASE` (base a constant,
   `platform::reserve_memory` before compiling, in the cache key), hook index in the stub,
   dense `rt_lookup`, small functions inlined, flags only where read, rep movs/stos as loops,
-  x87 registers cached, control word as a variable, 24-bit rounding inline, versions for
-  0xc7f/0x07f/usual control words; see recomp_kit's GUIDE 8a and LESSONS). B&W's own in
+  x87 registers cached; see recomp_kit's GUIDE 8a and LESSONS). Since 2026-12-23 the lifter itself
+  is ours, no longer the kit's (`lift.rs`, `lift/flow.rs`, `lift/x87.rs`; "The lifter" below).
+  B&W's own in
   them: 16-bit `mul`/`imul r16` and `shld`/`shrd r16` (QMixer, `tests/word.rs`); leaf
   functions without loops up to 40 instructions are inlined too (`INLINE_LEAF_MAX`, the C
   runtime's `_ftol` 0x7a1400; an unsupported instruction in it stays the callee's
@@ -150,6 +151,29 @@ dead code here, and the rewritten-instruction variants of future_rust_cop are no
 one of them ever runs, it shows as a call to an unknown address (0xfc1b37 is no entry).
 Discovery still decodes some of the dead code from its "code address in data" rule, hence the
 warnings for fields 0xfc1776 and 0xfc1bcf (harmless).
+
+## The lifter (2026-12-23)
+
+`lift::flow::Analysis` looks at the whole program first, then each function is lifted:
+- Both games run ~99.8% of their time under control word 0x07f (24 bits, to nearest). So each
+  function has two copies of its code: the near one computes with real f32 values, the general one
+  with doubles under any control word (53/64 bits to nearest inline, else `rt_fpu_round`). The near
+  one tests the control word only where it matters and goes to the same instruction of the general
+  one (`deopt`; nothing may be changed before it), which returns at loop heads. One deliberate
+  difference: a sum beyond FLT_MAX is infinite at once.
+- An x87 register has a fixed place relative to TOP at the entry (`Known`: depth, which are floats,
+  control word tested). Where paths meet with different states, a block between them converts
+  (`edge`, `way`, `conform`): `flow` being wrong costs speed, not correctness.
+- What must be right is the liveness (`live`): flags, x87 condition codes and registers over calls
+  and returns; only what is read later is stored. Assumed: no flags pass a call through a pointer,
+  and ecx is no return value unless a direct caller reads it. `examples/flow <game folder>` lists
+  every place that seems to break this (both games 2026-12-23: only data decoded as code and shifts).
+- A compare and its jump are one (`Last`, `truth`: also `fcomp; fnstsw ax; test ah`); `_ftol` is made
+  in place (`flow::is_ftol`).
+- `BW_NO_NEAR24=1`: starts in the general code. `X87_CACHE` off is the reference for the tests
+  (`tests/x87_float.rs`: random programs; `ftol.rs`, `conditions.rs`). `smc.variants` (rewritten
+  opcodes) is not supported any more. A change in the lifter: run the tests, `examples/install` into
+  a folder of its own (the patch 1.20 runs through it too; compare the files), then both games.
 
 ## Creature Isle (2026-12-19)
 
@@ -470,7 +494,7 @@ Speed (2026-12-21; the world at 800x600, VSync off, Max FPS unlimited: ~69 -> ~1
 - LHaudiodllR fades a sound started again while it plays and lets the main thread sleep for it,
   20 ms in the original: `lionhead::shorten_fades` makes both 5 (three places, found by their
   code, both versions of the DLL).
-- Flag analysis (`flag_liveness`): an instruction that may leave the flags alone must also count
+- Flag analysis (`lift::flow`): an instruction that may leave the flags alone must also count
   as reading them: shifts by 0, `repe cmps`/`repne scas` with ecx 0 (Creature Isle crashed in the
   world at 0x68b1bb). To find such a fault: `BW_FLAGS_ALL=1`, `BW_NO_INLINE=1` (delete
   `compiled.bin` each time); a crash with BW_SAMPLE set names the instruction.
