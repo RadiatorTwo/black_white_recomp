@@ -1,7 +1,8 @@
 **Black & White** (Lionhead, 2001) and its add-on **Creature Isle** as a native program for 64-bit Windows and Linux. Nothing of the game is included: you need your own CD.
 
-## New in 0.1.1
+## New in 0.2.0
 
+- **Throwing at a high frame rate:** above 100 frames a second a thrown stone got only a part of the hand's speed and fell short, at 480 it flew about a quarter as far as at 60. It now flies about as far at any frame rate, in both games.
 - **Smoke at a high frame rate:** above about 255 frames a second no house smoked. Snow on houses, trees and fields could not change above 62; that is corrected too, but has not been seen in the game yet.
 - **Smooth leaves:** anti-aliasing now also smooths the edges of leaves and fences. On by default when anti-aliasing is on; the switch is in the F10 menu and in the launcher.
 - **Creature's shadow:** seen from far above in a small window, the creature drew dark bands and a square around itself.
