@@ -76,7 +76,8 @@ game's DLLs IFC22, LHLogR, LHaudiodllR, LHMultiplayerR, LHDialogLib, wearasr, bi
   `game_files/BlackWhite` next to it (or the current folder's, as the kit's `root`), the same
   steps as `examples/install`; installed = runblack.exe of 8,663,040 bytes. Its `main` calls
   `rtpatch::child_if_asked` first (RTPatch runs in a child of the launcher). Play starts
-  `black_white_recomp[.exe]` next to it or in a `target/release` above it, with the game folder.
+  `black_white_recomp[.exe]` next to it or in a `target/release` above it, with the game folder
+  (`src/spawn.rs`, never std's Command: that hands the OpenGL driver's handles down to the game).
   Backups (`backups/`): `registry.txt` and `Profiles/` (saved games, creatures). Look in
   `theme.rs` (Cinzel, OFL, `assets/`); English texts. `launcher.cfg` next to it.
   `cargo build --release --manifest-path launcher/Cargo.toml`, `cargo test` there.

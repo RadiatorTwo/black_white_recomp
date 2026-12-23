@@ -17,10 +17,9 @@ mod display;
 mod saves;
 mod theme;
 
-use black_white_recomp::{game, rtpatch, setup};
+use black_white_recomp::{game, rtpatch, setup, spawn};
 use eframe::egui::{self, ComboBox, RichText, vec2};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 /// The game's folder below `game_files`.
@@ -186,7 +185,7 @@ fn open(target: &str) -> std::io::Result<()> {
     } else {
         "xdg-open"
     };
-    Command::new(program).arg(target).spawn().map(drop)
+    spawn::start(Path::new(program), &[target.as_ref()])
 }
 
 /// What the launcher sets up or starts.
@@ -373,11 +372,12 @@ impl App {
                     }
                 }
                 if let Some(program) = program.filter(|_| play) {
-                    let mut c = Command::new(&program);
+                    let mut args = vec![dir.as_os_str()];
                     if part == Part::Isle {
-                        c.arg("--creature-isle");
+                        args.insert(0, "--creature-isle".as_ref());
                     }
-                    c.arg(&dir).spawn().map_err(|e| format!("Cannot start {}: {e}", program.display()))?;
+                    // without our handles: the game would keep the OpenGL driver's until its end
+                    spawn::start(&program, &args).map_err(|e| format!("Cannot start {}: {e}", program.display()))?;
                     send(Msg::Launched);
                 } else {
                     send(Msg::Done(if part == Part::Isle { "Creature Isle is installed." } else { "The game is installed." }.into()));

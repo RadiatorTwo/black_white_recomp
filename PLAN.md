@@ -2,6 +2,11 @@
 
 ## Done
 
+- 2026-12-23: The launcher starts the game without its own handles (from rust_pod_gold 99c4e0c,
+  `src/spawn.rs`): std's Command hands down every inheritable one, also the OpenGL driver's, and the
+  game kept them until its end. POD's issue #14 (a blue screen when the game ended, only when the
+  launcher had started it) is not confirmed as fixed by it, and was never reported here.
+
 - 2026-12-23: From far above in a small window the creature drew four bands and a square of shadow
   around it (seen by the user at 800x600): its 32x32 shadow texture was sampled from our mipmaps,
   where the shadow reaches the empty border, which clamping carries on over the block. The shadow's

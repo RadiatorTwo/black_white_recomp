@@ -18,5 +18,6 @@ pub mod rt;
 pub mod rtpatch;
 pub mod setup;
 pub mod smc;
+pub mod spawn;
 pub mod splash;
 pub mod platform;
