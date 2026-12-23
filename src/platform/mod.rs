@@ -37,6 +37,7 @@ pub mod shadows;
 pub mod small;
 pub mod stats;
 pub mod timestep;
+pub mod throw;
 pub mod user32;
 pub mod vblank;
 pub mod waveout;
@@ -984,6 +985,7 @@ pub fn hooks(title: Title) -> &'static [(u32, rt::Hook)] {
             (shadows::FINISH, shadows::finish),
             (timestep::STEP, timestep::step),
             (timestep::MS, timestep::ms),
+            (throw::FOLLOW, throw::follow),
             (crt::SWPRINTF, crt::swprintf),
         ],
         // It puts code of its own before CreateFileA and GetFileAttributesA that looks in the
@@ -1000,6 +1002,7 @@ pub fn hooks(title: Title) -> &'static [(u32, rt::Hook)] {
             (shadows::FINISH_ISLE, shadows::finish),
             (timestep::STEP_ISLE, timestep::step),
             (timestep::MS_ISLE, timestep::ms),
+            (throw::FOLLOW_ISLE, throw::follow),
             (crt::SWPRINTF_ISLE, crt::swprintf),
             (0x8c_d0d0, just_return),
             (0x1011_f5b0, just_return),

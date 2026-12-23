@@ -2,6 +2,9 @@
 
 ## Done
 
+- 2026-12-23: Throwing at a high frame rate (`throw.rs`, both games; CLAUDE.md, "Speed"): a thrown
+  stone got only a part of the hand's speed above 100 fps (480 fps: 56 m instead of 201 m). Measured
+  with a scripted mouse in both games; not yet tried by hand on the 480 Hz display.
 - 2026-12-23: Smoke at a high frame rate: above 255 fps no house smoked (the puffs' age grew by
   `ms * 0.255` cut to a whole number: 0). Also a mist, particles and the snow on objects and fields
   (that one stood still above 62 fps). `timestep.rs`. Main game, village, ~640 fps: 4 steps in 3 s

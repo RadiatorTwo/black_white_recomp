@@ -469,6 +469,13 @@ Speed (2026-12-21; the world at 800x600, VSync off, Max FPS unlimited: ~69 -> ~1
   other ~40 uses of `_ftol` near that time were looked through: they add up floats. Houses do not
   smoke all the time, the same seconds at any rate; measure the puffs' ages in the guest's memory
   (object of 0x7f8b60: ten ages at +20h, 255 a second), not pictures.
+- Throwing at a high frame rate (2026-12-23, `throw.rs`, both games): while the button is held to
+  throw (interface state 0x17), the hand hangs on a spring (0x5b43fc, steps of 10 ms), whose speed the
+  thrown thing gets (0x5d4db0; the hand's +48C8h). The loop made at least one step a picture, so above
+  100 fps the spring's time ran ahead and throws got weaker. `follow` stands in its place, with steps of
+  the time that has passed. The same scripted throw of a stone: 58 units a second and 201 m at 60 fps, 17 and
+  56 m at 480 before; now 56-60 and 184-210 m at 60, 144, 240 and 480. A throw in `BW_INPUT`:
+  `rclick@x,y*200` picks up, `rclick@x,y*400` with `move@` items every 2 ms until after its end throws.
 - The camera for tests (2026-12-23, `camera.rs`, both games): F11 adds its place and the point it
   looks at to `camera.txt` in the main game's folder; `BW_INPUT="90000:camera"` goes to the last one,
   `camera@2` to the second, `camera@x,y,z,x,y,z` anywhere. Take saved places: one inside a mountain

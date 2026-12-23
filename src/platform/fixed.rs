@@ -33,6 +33,11 @@ pub struct Fixed {
     /// particles), and the two places that divide it by 16 (snow on objects, on fields).
     pub age_steps: [u32; 4],
     pub snow_steps: [u32; 2],
+    /// `throw`: the loop that moves the hand while it throws; the time passed and the time the loop
+    /// has reached (two words, ms); its numbers (pull, damping, highest speed).
+    pub throw_loop: u32,
+    pub throw_clock: u32,
+    pub throw_spring: [u32; 3],
     /// The game object's pointer and the camera's pointer in it (`camera`).
     pub game: u32,
     pub camera: u32,
@@ -54,6 +59,9 @@ static BLACK_WHITE: Fixed = Fixed {
     ftol: 0x7a_1400,
     age_steps: [0x7f_8fe0, 0x7f_a3ca, 0x7f_a608, 0x5e_5150],
     snow_steps: [0x63_b5fa, 0x7f_79ee],
+    throw_loop: 0x5b_43fc,
+    throw_clock: 0xd1_3f50,
+    throw_spring: [0xbf_0198, 0xbf_019c, 0xc3_71fc],
     game: 0xd0_195c,
     camera: 0x25_02c0,
     camera_view: 0xea_1db8,
@@ -73,6 +81,9 @@ static CREATURE_ISLE: Fixed = Fixed {
     ftol: 0x7b_9510,
     age_steps: [0x81_5c50, 0x81_703a, 0x81_7278, 0x5f_ce80],
     snow_steps: [0x65_163a, 0x81_465e],
+    throw_loop: 0x5c_990e,
+    throw_clock: 0xd9_21c8,
+    throw_spring: [0xc6_0cc8, 0xc6_0ccc, 0xca_a77c],
     game: 0xd7_b614,
     camera: 0x24_c400,
     camera_view: 0xf2_6718,

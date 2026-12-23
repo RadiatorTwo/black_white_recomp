@@ -88,6 +88,9 @@ impl Game {
         if !crate::platform::timestep::patch(&mut exe, title) {
             eprintln!("warning: the effects' code is not the known one: no smoke at a high frame rate");
         }
+        if !crate::platform::throw::patch(&mut exe, title) {
+            eprintln!("warning: the throwing hand's code is not the known one: weak throws at a high frame rate");
+        }
         // and the models
         if !crate::platform::models::patch(&mut exe, title) {
             eprintln!("warning: the models' code is not the known one: they stay on the CPU");
